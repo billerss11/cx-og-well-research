@@ -20,6 +20,11 @@ FAMILY_CONTRACTS = {
             "water_volume": "Monthly Water Volume",
         },
     },
+    "production_flow": {
+        "identifiers": ("lease_number", "lease_unit_number", "measurement_location_id", "commingling_system_number"),
+        "units": {},
+        "aliases": {"lease": "lease_number", "system": "commingling_system_number"},
+    },
     "regulatory": {
         "identifiers": ("API_WELL_NUMBER", "SN_WAR"),
         "units": {},
@@ -233,6 +238,20 @@ DATASET_CATALOG = {
     ),
     "platform_approvals": _dataset("df_platform_approvals.parquet", "platforms"),
     "platform_removals": _dataset("df_platform_structure_removals.parquet", "platforms"),
+    "platform_authority_history": _dataset("df_platform_authority_history.parquet", "platforms", ("COMPLEX_ID_NUM", "STRUCTURE_NUMBER", "PLTFRM_ATH_TYPE", "SURF_LEASE_NUM", "STATE_LEASE_NUM", "SN_ROW_FK", "SN_RUE_FK")),
+    "platform_incidents": _dataset("df_platform_incidents.parquet", "platforms", ("ID_NUMBER", "STRUCTURE_NUMBER", "INC_NUMBER", "INC_ENFRC_CODE", "INC_ISSUE_DATE", "INSP_DATE")),
+    "platform_incident_counts": _dataset("df_platform_incident_counts.parquet", "platforms", ("ID_NUMBER", "STRUCTURE_NUMBER", "INC_COUNT")),
+    "platform_leases": _dataset("df_platform_leases.parquet", "leases", ("LEASE_NUMBER", "LEASE_STATUS_CD")),
+    "platform_right_of_ways": _dataset("df_platform_right_of_ways.parquet", "platforms", ("SN_ROW", "ROW_NUMBER", "ROW_STATUS_CD", "BUS_ASC_NAME")),
+    "platform_right_of_use_easements": _dataset("df_platform_right_of_use_easements.parquet", "platforms", ("SN_RUE", "RUE_NUMBER", "TEMP", "BUS_ASC_NAME")),
+    "mcp_flow_area_blocks": _dataset("df_mcp_flow_area_blocks.parquet", "production_flow", ("lease_number", "area_code", "block_number", "source_row_number")),
+    "mcp_flow_lease_operators": _dataset("df_mcp_flow_lease_operators.parquet", "production_flow", ("lease_number", "operator_number", "operator_name", "source_row_number")),
+    "mcp_flow_lease_units": _dataset("df_mcp_flow_lease_units.parquet", "production_flow", ("lease_unit_number", "measurement_location_id", "commingling_system_number", "source_row_number")),
+    "mcp_flow_measurement_locations": _dataset("df_mcp_flow_measurement_locations.parquet", "production_flow", ("measurement_location_id", "commingling_system_number", "source_row_number")),
+    "mcp_flow_systems": _dataset("df_mcp_flow_systems.parquet", "production_flow", ("commingling_system_number", "source_row_number")),
+    "lease_auction_leases": _dataset("df_lease_auction_leases.parquet", "leases", ("LEASE_NUMBER", "BROSNBID", "SALE_DATE", "BROBIDAMOUNT")),
+    "lease_auction_bids": _dataset("df_lease_auction_bids.parquet", "leases", ("SN_BID_FK", "MMS_COMPANY_NUM", "PERCENTINTEREST")),
+    "eor_hydrocarbon_intervals": _dataset("df_eor_mv_hcbearing_intervals.parquet", "wellbore", ("SN_HC_BEARING_INTVL", "SN_EOR_FK", "INTERVAL_NAME", "TOP_MD", "BOTTOM_MD", "HYDROCARBON_TYPE_CD")),
     "pipeline_permit_segments": _dataset("df_pipeline_permit_segments.parquet", "pipelines"),
     "pipeline_submittals": _dataset("df_pipeline_submittals.parquet", "pipelines"),
     "decom_estimates": _dataset("df_mv_decom_cost_estimates.parquet", "decommissioning"),
@@ -550,6 +569,9 @@ LEASE_UNITS = {
 }
 
 TABLE_UNITS = {
+    "eor_hydrocarbon_intervals": {"TOP_MD": "ft", "BOTTOM_MD": "ft"},
+    "lease_auction_leases": {"BROBIDAMOUNT": "USD", "BROBIDPERUNIT": "USD per reported area unit", "ROYALTY_RATE": "as reported"},
+    "lease_auction_bids": {"PERCENTINTEREST": "pct"},
     "boreholes": BOREHOLE_UNITS,
     "production": PRODUCTION_UNITS,
     "points": TRAJECTORY_UNITS,

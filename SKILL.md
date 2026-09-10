@@ -1,6 +1,6 @@
 ---
 name: cx-og-well-research
-description: Query current CX Gulf of Mexico O&G data for wells, fields, leases, production, regulatory evidence, approvals, platforms, pipelines, casing, decommissioning, and raw tables. Use for non-map Vue-equivalent queries, exact/fuzzy discovery, drill-downs, comparisons, audits, rankings, dossiers, and source-backed answers.
+description: Retrieve and interpret CX Gulf of Mexico oil and gas data for wells, fields, leases, production, regulatory evidence, infrastructure, and decommissioning. Use for exact/fuzzy discovery, evidence drill-downs, historical comparisons, statistics, and source-backed research conclusions.
 ---
 
 # CX O&G Research
@@ -15,8 +15,10 @@ $script = Join-Path $skillRoot "scripts\cx_og_research.py"
 conda run -n cxstreamlit python $script <command...>
 ```
 
-The CLI reads only CX Parquet datasets. It does not require the CX application
-repository. Global options precede the command: `--data-dir`, `--format
+The CLI reads CX Parquet datasets and, when present, optional geodatabase
+attributes for assets. It never needs geometry or the application repository.
+The target is text-based retrieval, interpretation, and conclusions; maps,
+charts, and visual interaction are outside this skill. Global options precede the command: `--data-dir`, `--format
 json|markdown`, `--output`, `--sample-limit`. JSON is default. Use `<group> -h`
 or `<group> <action> -h` for syntax.
 
@@ -37,9 +39,10 @@ advanced override; never require the user to understand or configure it.
 ## Route
 
 - Discovery/evidence: `wells search|suggestions|filter-options`; `evidence search|detail`.
-- Known API: `well identity|summary|availability|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
+- Known API: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
 - Fields/production: `fields list|wells|compare|trajectory-comparison|leases|lease-context`; `production compare`.
-- Infrastructure/regulatory: `platforms search|detail`; `pipelines search|detail`; `approvals search|options`.
+- Infrastructure/regulatory: `platforms search|detail`; `pipelines search|detail`; `approvals search|options`; `flow <lease numbers...>` for reported production-flow associations.
+- Gulf-wide statistics: `dashboard [all|overview|wells|production|pipelines|platforms|applications|decommissioning]` returns numerical aggregates and definitions.
 - Bulk/global: `bulk files|war`; `casing search`; `decommissioning search|authorities|authority|well|pipeline|platform`; `tables list|describe|rank`; `doctor`.
 
 ## Rules
@@ -50,7 +53,12 @@ advanced override; never require the user to understand or configure it.
 - Separate APD planned from WAR actual casing; production completion names from EOR IDs; current/terminated owners from inferred buyers/sellers.
 - Return document metadata from Parquet. Do not discover or return local document paths.
 - Preserve scalar latitude/longitude fields in query results. Exclude rendered maps, geometry, GeoJSON, bathymetry, shelf layers, and map-only coordinate systems.
-- Use `--page-size` for pages/history and `--sample-limit` for dossier/representative samples.
+- Detailed production, wellbore, and trajectory queries return full records by default. Ownership uses `--page` and `--page-size` with per-lease totals; continue pages when the question requires complete history. Pipeline submittals use `--history-page` and `--history-page-size`.
+- `--sample-limit` bounds dossiers and previews. Explicit sampling of production comparison, trajectory analysis, or asset detail is a preview, not complete evidence. Read truncation/count metadata; never infer a trend or absence from a preview. Use `--output <result.json>` for large results and summarize the relevant evidence.
+- Production streams are keyed jointly by completion, interval, and product. Their rates use validated reported producing days; whole-well/comparison rates use calendar days. Preserve `rate_basis` and `rate_status`, and distinguish requested-period totals from full-history totals. See `references/production.md`.
+- Original bid participants are historical auction evidence, not current owners. MCP lease associations do not establish physical connectivity or flow direction. Exclude ambiguous platform approvals; do not replace a missing match with a guess.
+- Treat seven-category coverage as evidence availability, not a quality score. For exact API batches, report `not_returned` as not returned under the requested filters, not proof that the well does not exist.
+- Lead with the answer supported by retrieved records. Cite identifiers, dates, source files, units, and the calculation/denominator used. Separate reported facts from derived comparisons or inferences; retain limitations that could change the conclusion.
 
 ## References
 
@@ -59,6 +67,7 @@ Load only what applies:
 - `references/api-parity.md`: command coverage, special forms, exclusions.
 - `references/regulatory.md`: applications, evidence, documents, approvals.
 - `references/assets.md`: platform/pipeline detail, cathodic protection.
+- `references/production.md`, `flow.md`, `dashboard.md`: rate interpretation, reported lease associations, and Gulf-wide numerical statistics.
 - `references/casing.md`, `lease.md`, `trajectory.md`, `decommissioning.md`: domain interpretation.
 - `references/dataset-contract.md`: availability, schemas, units, rankings.
 - `references/output-rules.md`: envelope, exit codes, answer contract.

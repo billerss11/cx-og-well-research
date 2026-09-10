@@ -1,6 +1,6 @@
 interface:
   display_name: "CX O&G Research"
   short_description: "Query current CX O&G research data standalone."
-  default_prompt: "Use $cx-og-well-research to query current Gulf of Mexico wells, fields, pipelines, regulatory evidence, or any non-map query exposed by the CX research app."
+  default_prompt: "Use $cx-og-well-research to retrieve CX Gulf of Mexico data and explain source-backed conclusions, preserving identifiers, time periods, units, calculation definitions, and evidence limitations."
 policy:
   allow_implicit_invocation: true

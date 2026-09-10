@@ -113,6 +113,7 @@ RAW_DATASETS = {
     "bhp_surveys": ("bhp", "API_WELL_NUMBER"),
     "eor_main": ("eor_main", "API_WELL_NUMBER"),
     "eor_completions": ("eor_completions", None),
+    "hydrocarbon_intervals": ("eor_hydrocarbon_intervals", None),
     "geological_markers": ("eor_geomarkers", None),
     "perforations": ("eor_perf", None),
     "war_casing_summary": ("war_tubular", None),
@@ -401,6 +402,7 @@ def _paged_wells(
     page_size: int,
     sort_by: str,
     sort_direction: str,
+    exact_api: list[str] | None = None,
 ) -> dict[str, Any]:
     projection = _well_projection(data_dir, where_sql)
     direction = "DESC" if sort_direction == "desc" else "ASC"
@@ -415,17 +417,34 @@ def _paged_wells(
         [*parameters, page_size, (page - 1) * page_size],
     )
     total = int(frame.iloc[0]["_total_count"]) if not frame.empty else 0
+    if frame.empty and page > 1:
+        total = int(duckdb_df(f"SELECT COUNT(*) AS n FROM ({projection}) AS wells", parameters).iloc[0]["n"])
     if "_total_count" in frame:
         frame = frame.drop(columns=["_total_count"])
     hidden_columns = [column for column in frame.columns if str(column).startswith("_")]
     if hidden_columns:
         frame = frame.drop(columns=hidden_columns)
-    return {
-        "rows": _records(frame),
+    from well_research_well_context import well_data_coverage
+
+    rows = _records(frame)
+    coverage_by_api = well_data_coverage(data_dir, [str(row["API well number"]) for row in rows])
+    for row in rows:
+        row["Data coverage"] = coverage_by_api.get(str(row["API well number"]))
+    result = {
+        "rows": rows,
         "page": page,
         "page_size": page_size,
         "total_count": total,
     }
+    if exact_api and len(exact_api) > 1:
+        all_matches = duckdb_df(f'SELECT "API well number" FROM ({projection}) AS wells', parameters)
+        matched = set(all_matches["API well number"].astype(str))
+        result["exact_api_batch"] = {
+            "requested": exact_api,
+            "matched": [api for api in exact_api if api in matched],
+            "not_returned": [api for api in exact_api if api not in matched],
+        }
+    return result
 
 
 def search_wells(
@@ -467,6 +486,7 @@ def search_wells(
             page_size=page_size,
             sort_by=sort_by,
             sort_direction=sort_direction,
+            exact_api=exact_api,
         )
 
     terms = [term.strip() for term in normalized.split(",") if term.strip()][:10]
@@ -1076,102 +1096,17 @@ def production_comparison(
     data_dir: Path,
     api_well_numbers: list[str],
     group_by: str,
-    sample_limit: int = 10,
+    sample_limit: int | None = None,
+    *,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    trim_inactive: bool = False,
 ) -> dict[str, Any]:
-    values = list(dict.fromkeys(value.strip() for value in api_well_numbers if value.strip()))
-    if not values:
-        raise ValueError("Provide at least one API well number")
-    frame = _production_stream_rows(data_dir, values)
-    dimension = {
-        "completion": "completion_name",
-        "product": "product_code",
-        "interval": "production_interval_code",
-    }.get(group_by)
-    series: list[dict[str, Any]] = []
-    totals = {
-        "well_count": len(values),
-        "series_count": 0,
-        "oil_bbl": float(frame["oil_bbl"].fillna(0).sum()) if not frame.empty else 0,
-        "gas_mcf": float(frame["gas_mcf"].fillna(0).sum()) if not frame.empty else 0,
-        "water_bbl": float(frame["water_bbl"].fillna(0).sum()) if not frame.empty else 0,
-    }
-    for api in values:
-        well_rows = frame[frame["api_well_number"].astype(str) == api].copy()
-        well_name = (
-            str(well_rows["well_name"].dropna().iloc[0])
-            if not well_rows.empty and well_rows["well_name"].notna().any()
-            else None
-        )
-        operator = (
-            str(well_rows["operator_name"].dropna().iloc[0])
-            if not well_rows.empty and well_rows["operator_name"].notna().any()
-            else None
-        )
-        well_label = f"{well_name} · {api}" if well_name else api
-        grouped: list[tuple[Any, pd.DataFrame]]
-        if dimension is None:
-            grouped = [(None, well_rows)]
-        else:
-            grouped = list(well_rows.groupby(dimension, dropna=False))
-        for dimension_value, selected in grouped:
-            if selected.empty:
-                monthly = selected
-            else:
-                monthly = (
-                    selected.groupby("production_date", dropna=False)
-                    .agg(
-                        oil_bbl=("oil_bbl", "sum"),
-                        gas_mcf=("gas_mcf", "sum"),
-                        water_bbl=("water_bbl", "sum"),
-                        days_on_production=("days_on_production", "max"),
-                        calendar_days=("calendar_days", "max"),
-                    )
-                    .reset_index()
-                    .sort_values("production_date")
-                )
-                for volume, rate in (
-                    ("oil_bbl", "oil_bpd"),
-                    ("gas_mcf", "gas_mcfpd"),
-                    ("water_bbl", "water_bpd"),
-                ):
-                    monthly[rate] = monthly[volume] / monthly["calendar_days"]
-                monthly["production_date"] = pd.to_datetime(
-                    monthly["production_date"], errors="coerce"
-                ).dt.date
-                monthly["rate_basis"] = "calendar_days"
-                monthly["rate_status"] = "valid"
-            dimension_text = None if pd.isna(dimension_value) else str(dimension_value)
-            label = well_label
-            if dimension is not None:
-                label += f" · {group_by.title()} {dimension_text or 'Not reported'}"
-            series.append(
-                {
-                    "series_key": api if dimension is None else f"{api}:{group_by}:{dimension_text or 'Not reported'}",
-                    "label": label,
-                    "api_well_number": api,
-                    "well_name": well_name,
-                    "operator_name": operator,
-                    "completion_name": dimension_text if group_by == "completion" else None,
-                    "production_interval_code": dimension_text if group_by == "interval" else None,
-                    "product_code": dimension_text if group_by == "product" else None,
-                    "summary": {
-                        "oil_bbl": float(monthly["oil_bbl"].fillna(0).sum()) if not monthly.empty else 0,
-                        "gas_mcf": float(monthly["gas_mcf"].fillna(0).sum()) if not monthly.empty else 0,
-                        "water_bbl": float(monthly["water_bbl"].fillna(0).sum()) if not monthly.empty else 0,
-                        "months": int(len(monthly)),
-                    },
-                    "row_count": int(len(monthly)),
-                    "rows": _records(monthly.head(sample_limit)),
-                    "truncated": len(monthly) > sample_limit,
-                }
-            )
-    totals["series_count"] = len(series)
-    return {
-        "group_by": group_by,
-        "api_well_numbers": values,
-        "totals": totals,
-        "series": series,
-    }
+    from well_research_production_queries import production_comparison as query
+    return query(
+        data_dir, api_well_numbers, group_by, sample_limit,
+        date_from=date_from, date_to=date_to, trim_inactive=trim_inactive,
+    )
 
 
 def search_approvals(
@@ -2564,6 +2499,106 @@ def well_timeline(
     }
 
 
+_PLATFORM_OPTIONAL_FILES = {
+    "platform_authority_history": "df_platform_authority_history.parquet",
+    "platform_incidents": "df_platform_incidents.parquet",
+    "platform_incident_counts": "df_platform_incident_counts.parquet",
+    "platform_leases": "df_platform_leases.parquet",
+    "platform_right_of_ways": "df_platform_right_of_ways.parquet",
+    "platform_right_of_use_easements": "df_platform_right_of_use_easements.parquet",
+}
+
+
+def _asset_optional_path(data_dir: Path, key: str, filename: str) -> Path:
+    return data_dir / DATASETS.get(key, filename)
+
+
+def _asset_optional_sql(data_dir: Path, key: str, filename: str) -> str:
+    path = _asset_optional_path(data_dir, key, filename)
+    escaped = path.as_posix().replace("'", "''")
+    return f"read_parquet('{escaped}')"
+
+
+def _asset_rows(frame: pd.DataFrame, limit: int | None) -> list[dict[str, Any]]:
+    rows = _records(frame)
+    return rows if limit is None else rows[: max(limit, 0)]
+
+
+def _asset_sample_metadata(total_count: int, returned_count: int) -> dict[str, Any]:
+    return {
+        "returned_count": returned_count,
+        "total_count": total_count,
+        "truncated": returned_count < total_count,
+    }
+
+
+def _asset_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return None if not text or text.casefold() in {"nan", "<na>", "none"} else text
+
+
+def _asset_integer(value: Any) -> int | None:
+    text = _asset_text(value)
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _platform_identity(row: dict[str, Any]) -> tuple[str, str] | None:
+    complex_id = _asset_key(row.get("COMPLEX_ID_NUM"))
+    structure_number = _asset_key(row.get("STRUCTURE_NUMBER"))
+    if not complex_id or not structure_number:
+        return None
+    return complex_id, structure_number
+
+
+def _platform_location_key(
+    row: dict[str, Any],
+    *,
+    name_field: str,
+) -> tuple[str, str, str] | None:
+    area = _asset_text(row.get("AREA_CODE"))
+    block = _asset_text(row.get("BLOCK_NUMBER"))
+    name = _asset_text(row.get(name_field))
+    if not area or not block or not name:
+        return None
+    return area.upper(), "".join(block.upper().split()), name.upper()
+
+
+def _platform_full_approval_key(
+    row: dict[str, Any],
+    *,
+    name_field: str,
+) -> tuple[str, str, str, str] | None:
+    lease = _asset_text(row.get("LEASE_NUMBER"))
+    location = _platform_location_key(row, name_field=name_field)
+    if not lease or location is None:
+        return None
+    return lease.upper(), *location
+
+
+def _sort_asset_history(
+    rows: list[dict[str, Any]],
+    date_fields: tuple[str, ...],
+) -> None:
+    rows.sort(
+        key=lambda item: next(
+            (str(item[field]) for field in date_fields if item.get(field)), ""
+        ),
+        reverse=True,
+    )
+
+
 def _search_platforms_parquet(
     data_dir: Path,
     *,
@@ -2773,7 +2808,7 @@ def platform_detail(
     data_dir: Path,
     complex_id: int,
     structure_number: int,
-    sample_limit: int,
+    sample_limit: int | None,
 ) -> dict[str, Any]:
     _require(data_dir, "structures")
     structure = duckdb_df(
@@ -2787,23 +2822,113 @@ def platform_detail(
         [complex_id, structure_number],
     )
     if structure.empty:
-        return {"platform": None, "approvals": [], "removal_history": []}
+        return {
+            "platform": None,
+            "source_attributes": None,
+            "approvals": [],
+            "approval_history": [],
+            "approval_match_methods": [],
+            "regulatory_approvals": [],
+            "removal_history": [],
+            "authority_history": [],
+            "incident_history": [],
+            "incident_count": 0,
+            "reported_incident_count": None,
+            "warnings": [],
+        }
     row = _records(structure)[0]
-    approvals = pd.DataFrame()
-    if parquet_path(data_dir, "platform_approvals").is_file():
-        approvals = duckdb_df(
+    source_rows, warnings = _gdb_property_rows(
+        data_dir, "Platforms", "Platforms"
+    )
+    source_attributes = None
+    if source_rows is not None:
+        wanted = (_asset_key(complex_id), _asset_key(structure_number))
+        for source in source_rows:
+            if _platform_identity(source) == wanted:
+                source_attributes = {
+                    "complex_id": source.get("COMPLEX_ID_NUM"),
+                    "structure_number": source.get("STRUCTURE_NUMBER"),
+                    "structure_name": source.get("STRUCTURE_NAME"),
+                    "install_date": source.get("INSTALL_DATE"),
+                    "removal_date": source.get("REMOVAL_DATE"),
+                }
+                break
+
+    all_structures = _records(
+        duckdb_df(
             f"""
-            SELECT *
-            FROM {parquet_sql(data_dir, "platform_approvals")}
-            WHERE UPPER(TRIM(COALESCE(AREA_CODE, ''))) = UPPER(TRIM(?))
-              AND REGEXP_REPLACE(UPPER(TRIM(COALESCE(BLOCK_NUMBER, ''))), '\\s+', '', 'g')
-                  = REGEXP_REPLACE(UPPER(TRIM(?)), '\\s+', '', 'g')
-              AND UPPER(TRIM(COALESCE(PLATFORM_NAME, '')))
-                  = UPPER(TRIM(COALESCE(?, '')))
-            ORDER BY PLATFORM_APPROVAL_DATE DESC NULLS LAST
-            """,
-            [row.get("AREA_CODE"), row.get("BLOCK_NUMBER"), row.get("STRUCTURE_NAME")],
+            SELECT COMPLEX_ID_NUM, STRUCTURE_NUMBER, LEASE_NUMBER,
+                   AREA_CODE, BLOCK_NUMBER, STRUCTURE_NAME
+            FROM {parquet_sql(data_dir, "structures")}
+            """
         )
+    )
+    eligible_keys = (
+        {
+            key
+            for source in source_rows or []
+            if (key := _platform_identity(source)) is not None
+        }
+        if source_rows is not None
+        else {
+            key
+            for item in all_structures
+            if (key := _platform_identity(item)) is not None
+        }
+    )
+    full_candidates: defaultdict[tuple[str, str, str, str], set[tuple[str, str]]] = (
+        defaultdict(set)
+    )
+    location_candidates: defaultdict[tuple[str, str, str], set[tuple[str, str]]] = (
+        defaultdict(set)
+    )
+    for item in all_structures:
+        key = _platform_identity(item)
+        if key is None or key not in eligible_keys:
+            continue
+        full_key = _platform_full_approval_key(item, name_field="STRUCTURE_NAME")
+        location_key = _platform_location_key(item, name_field="STRUCTURE_NAME")
+        if full_key:
+            full_candidates[full_key].add(key)
+        if location_key:
+            location_candidates[location_key].add(key)
+
+    wanted = (_asset_key(complex_id), _asset_key(structure_number))
+    wanted_location = _platform_location_key(row, name_field="STRUCTURE_NAME")
+    approval_rows: list[dict[str, Any]] = []
+    ambiguous_approval_count = 0
+    approvals_path = parquet_path(data_dir, "platform_approvals")
+    if approvals_path.is_file():
+        candidate_approvals = _records(
+            duckdb_df(f"SELECT * FROM {parquet_sql(data_dir, 'platform_approvals')}")
+        )
+        for approval in candidate_approvals:
+            full_key = _platform_full_approval_key(
+                approval, name_field="PLATFORM_NAME"
+            )
+            location_key = _platform_location_key(
+                approval, name_field="PLATFORM_NAME"
+            )
+            matched_key: tuple[str, str] | None = None
+            match_method: str | None = None
+            if full_key and len(full_candidates.get(full_key, set())) == 1:
+                matched_key = next(iter(full_candidates[full_key]))
+                match_method = "lease_location_exact"
+            elif location_key and len(location_candidates.get(location_key, set())) == 1:
+                matched_key = next(iter(location_candidates[location_key]))
+                match_method = "unique_location_fallback"
+            if matched_key == wanted and match_method:
+                approval["match_method"] = match_method
+                approval_rows.append(approval)
+            elif location_key == wanted_location and matched_key is None:
+                ambiguous_approval_count += 1
+        _sort_asset_history(
+            approval_rows,
+            ("PLATFORM_APPROVAL_DATE", "APPLICATION_RECEIVED_DATE"),
+        )
+    else:
+        warnings.append(f"Missing optional dataset: {approvals_path.name}")
+
     removals = pd.DataFrame()
     if parquet_path(data_dir, "platform_removals").is_file():
         removals = duckdb_df(
@@ -2815,6 +2940,10 @@ def platform_detail(
             ORDER BY REMOVAL_DATE DESC NULLS LAST, APPLICATION_FINAL_ACTION_DATE DESC NULLS LAST
             """,
             [complex_id, structure_number],
+        )
+    else:
+        warnings.append(
+            f"Missing optional dataset: {DATASETS['platform_removals']}"
         )
     regulatory_approvals = pd.DataFrame()
     if parquet_path(data_dir, "asset_approvals").is_file():
@@ -2829,52 +2958,261 @@ def platform_detail(
             """,
             [f"complex:{complex_id}"],
         )
+    else:
+        warnings.append(f"Missing optional dataset: {DATASETS['asset_approvals']}")
+
+    lease_statuses: dict[str, str | None] = {}
+    right_of_ways: dict[str, dict[str, Any]] = {}
+    right_of_use_easements: dict[str, dict[str, Any]] = {}
+    lookup_targets = (
+        ("platform_leases", lease_statuses, "LEASE_NUMBER"),
+        ("platform_right_of_ways", right_of_ways, "SN_ROW"),
+        (
+            "platform_right_of_use_easements",
+            right_of_use_easements,
+            "SN_RUE",
+        ),
+    )
+    for key, target, key_column in lookup_targets:
+        filename = _PLATFORM_OPTIONAL_FILES[key]
+        path = _asset_optional_path(data_dir, key, filename)
+        if not path.is_file():
+            warnings.append(f"Missing optional dataset: {filename}")
+            continue
+        for item in _records(
+            duckdb_df(f"SELECT * FROM {_asset_optional_sql(data_dir, key, filename)}")
+        ):
+            normalized_key = _asset_text(item.get(key_column))
+            if not normalized_key:
+                continue
+            if key == "platform_leases":
+                target[normalized_key.upper()] = _asset_text(
+                    item.get("LEASE_STATUS_CD")
+                )
+            else:
+                target[normalized_key.upper()] = item
+
+    authority_history: list[dict[str, Any]] = []
+    authority_filename = _PLATFORM_OPTIONAL_FILES["platform_authority_history"]
+    authority_path = _asset_optional_path(
+        data_dir, "platform_authority_history", authority_filename
+    )
+    if authority_path.is_file():
+        authority_source = _records(
+            duckdb_df(
+                f"""
+                SELECT *
+                FROM {_asset_optional_sql(data_dir, 'platform_authority_history', authority_filename)}
+                WHERE TRY_CAST(COMPLEX_ID_NUM AS BIGINT) = ?
+                  AND TRY_CAST(STRUCTURE_NUMBER AS BIGINT) = ?
+                """,
+                [complex_id, structure_number],
+            )
+        )
+        for item in authority_source:
+            surface_lease = _asset_text(item.get("SURF_LEASE_NUM"))
+            state_lease = _asset_text(item.get("STATE_LEASE_NUM"))
+            row_key = _asset_text(item.get("SN_ROW_FK"))
+            rue_key = _asset_text(item.get("SN_RUE_FK"))
+            row_record = right_of_ways.get(row_key.upper()) if row_key else None
+            rue_record = (
+                right_of_use_easements.get(rue_key.upper()) if rue_key else None
+            )
+            if surface_lease:
+                kind = "federal_lease"
+                number = surface_lease
+                status_code = lease_statuses.get(surface_lease.upper())
+                holder = None
+            elif row_record:
+                kind = "right_of_way"
+                number = _asset_text(row_record.get("ROW_NUMBER"))
+                status_code = _asset_text(row_record.get("ROW_STATUS_CD"))
+                holder = _asset_text(row_record.get("BUS_ASC_NAME"))
+            elif rue_record:
+                kind = "right_of_use_and_easement"
+                number = _asset_text(rue_record.get("RUE_NUMBER"))
+                status_code = _asset_text(rue_record.get("TEMP"))
+                holder = _asset_text(rue_record.get("BUS_ASC_NAME"))
+            elif state_lease:
+                kind = "state_lease"
+                number = state_lease
+                status_code = None
+                holder = None
+            else:
+                kind = "other"
+                number = None
+                status_code = None
+                holder = None
+            authority_history.append(
+                {
+                    "authority_type_code": _asset_text(
+                        item.get("PLTFRM_ATH_TYPE")
+                    ),
+                    "authority_kind": kind,
+                    "authority_number": number,
+                    "status_code": status_code,
+                    "holder": holder,
+                    "surface_lease_number": surface_lease,
+                    "state_lease_number": state_lease,
+                }
+            )
+    else:
+        warnings.append(f"Missing optional dataset: {authority_filename}")
+
+    incident_history: list[dict[str, Any]] = []
+    incidents_filename = _PLATFORM_OPTIONAL_FILES["platform_incidents"]
+    incidents_path = _asset_optional_path(
+        data_dir, "platform_incidents", incidents_filename
+    )
+    if incidents_path.is_file():
+        incident_source = _records(
+            duckdb_df(
+                f"""
+                SELECT *
+                FROM {_asset_optional_sql(data_dir, 'platform_incidents', incidents_filename)}
+                WHERE TRY_CAST(ID_NUMBER AS BIGINT) = ?
+                  AND TRY_CAST(STRUCTURE_NUMBER AS BIGINT) = ?
+                """,
+                [complex_id, structure_number],
+            )
+        )
+        incident_fields = {
+            "incident_number": "INC_NUMBER",
+            "enforcement_code": "INC_ENFRC_CODE",
+            "structure_name": "STRUCTURE_NAME",
+            "company_number": "MMS_COMPANY_NUM",
+            "company_name": "COMPANY_NAME",
+            "issue_date": "INC_ISSUE_DATE",
+            "inspection_date": "INSP_DATE",
+        }
+        incident_history = [
+            {
+                output: item.get(source)
+                for output, source in incident_fields.items()
+            }
+            for item in incident_source
+        ]
+        _sort_asset_history(incident_history, ("issue_date", "inspection_date"))
+    else:
+        warnings.append(f"Missing optional dataset: {incidents_filename}")
+
+    reported_incident_count = None
+    counts_filename = _PLATFORM_OPTIONAL_FILES["platform_incident_counts"]
+    counts_path = _asset_optional_path(
+        data_dir, "platform_incident_counts", counts_filename
+    )
+    if counts_path.is_file():
+        count_rows = _records(
+            duckdb_df(
+                f"""
+                SELECT INC_COUNT
+                FROM {_asset_optional_sql(data_dir, 'platform_incident_counts', counts_filename)}
+                WHERE TRY_CAST(ID_NUMBER AS BIGINT) = ?
+                  AND TRY_CAST(STRUCTURE_NUMBER AS BIGINT) = ?
+                """,
+                [complex_id, structure_number],
+            )
+        )
+        for item in count_rows:
+            value = _asset_integer(item.get("INC_COUNT"))
+            if value is not None:
+                reported_incident_count = value
+    else:
+        warnings.append(f"Missing optional dataset: {counts_filename}")
+
     row.pop("LATITUDE", None)
     row.pop("LONGITUDE", None)
     row.pop("PTFRM_X_LOCATION", None)
     row.pop("PTFRM_Y_LOCATION", None)
-    source_rows, warnings = _gdb_property_rows(
-        data_dir, "Platforms", "Platforms"
-    )
-    source_attributes = None
-    if source_rows is not None:
-        wanted = (_asset_key(complex_id), _asset_key(structure_number))
-        for source in source_rows:
-            actual = (
-                _asset_key(source.get("COMPLEX_ID_NUM")),
-                _asset_key(source.get("STRUCTURE_NUMBER")),
-            )
-            if actual == wanted:
-                source_attributes = {
-                    "complex_id": source.get("COMPLEX_ID_NUM"),
-                    "structure_number": source.get("STRUCTURE_NUMBER"),
-                    "structure_name": source.get("STRUCTURE_NAME"),
-                    "install_date": source.get("INSTALL_DATE"),
-                    "removal_date": source.get("REMOVAL_DATE"),
-                }
-                break
-    if not regulatory_approvals.empty and approvals.empty:
+    if ambiguous_approval_count:
+        warnings.append(
+            f"Excluded {ambiguous_approval_count} platform approval record(s) because "
+            "their lease/location or location-only key matched multiple structures."
+        )
+    if not regulatory_approvals.empty and not approval_rows:
         warnings.append(
             f"Regulatory approvals resolve to complex {complex_id}, not specifically "
             f"to structure {structure_number}; they are returned as complex-level links."
         )
+    returned_approvals = (
+        approval_rows
+        if sample_limit is None
+        else approval_rows[: max(sample_limit, 0)]
+    )
+    returned_regulatory = _asset_rows(regulatory_approvals, sample_limit)
+    returned_removals = _asset_rows(removals, sample_limit)
+    returned_authorities = (
+        authority_history
+        if sample_limit is None
+        else authority_history[: max(sample_limit, 0)]
+    )
+    returned_incidents = (
+        incident_history
+        if sample_limit is None
+        else incident_history[: max(sample_limit, 0)]
+    )
+    approval_match_methods = sorted(
+        {str(item["match_method"]) for item in approval_rows}
+    )
     return {
         "platform": row,
         "source_attributes": source_attributes,
-        "approvals": top_rows(approvals, None, sample_limit),
-        "regulatory_approvals": top_rows(
-            regulatory_approvals, None, sample_limit
-        ),
-        "removal_history": top_rows(removals, None, sample_limit),
-        "warnings": warnings,
+        "approvals": returned_approvals,
+        "approval_history": returned_approvals,
+        "approval_match_methods": approval_match_methods,
+        "approval_matching": {
+            "match_basis": "unique lease+area+block+name, then unique area+block+name",
+            "matched_count": len(approval_rows),
+            "excluded_ambiguous_count": ambiguous_approval_count,
+        },
+        "regulatory_approvals": returned_regulatory,
+        "removal_history": returned_removals,
+        "authority_history": returned_authorities,
+        "incident_history": returned_incidents,
+        "incident_count": len(incident_history) if incidents_path.is_file() else None,
+        "returned_incident_row_count": len(returned_incidents),
+        "reported_incident_count": reported_incident_count,
+        "sampling": {
+            "sample_limit": sample_limit,
+            "approvals": _asset_sample_metadata(
+                len(approval_rows), len(returned_approvals)
+            ),
+            "regulatory_approvals": _asset_sample_metadata(
+                len(regulatory_approvals), len(returned_regulatory)
+            ),
+            "removal_history": _asset_sample_metadata(
+                len(removals), len(returned_removals)
+            ),
+            "authority_history": _asset_sample_metadata(
+                len(authority_history), len(returned_authorities)
+            ),
+            "incident_history": _asset_sample_metadata(
+                len(incident_history), len(returned_incidents)
+            ),
+        },
+        "warnings": list(dict.fromkeys(warnings)),
     }
+
+
+def _normalized_pipeline_products(
+    product: str | list[str] | None,
+) -> list[str]:
+    items = [product] if isinstance(product, str) else product or []
+    return list(
+        dict.fromkeys(
+            value
+            for item in items
+            for value in (part.strip() for part in str(item).split(","))
+            if value
+        )
+    )
 
 
 def _search_pipelines_parquet(
     data_dir: Path,
     *,
     status: str | None = None,
-    product: str | None = None,
+    product: str | list[str] | None = None,
     company: str | None = None,
     query: str | None = None,
     page: int = 1,
@@ -2883,13 +3221,16 @@ def _search_pipelines_parquet(
     _require(data_dir, "pipeline_permit_segments")
     conditions: list[str] = []
     parameters: list[Any] = []
-    for column, value in (
-        ("status_code", status),
-        ("product_code", product),
-    ):
-        if value:
-            conditions.append(f"LOWER(CAST({column} AS VARCHAR)) = LOWER(?)")
-            parameters.append(value.strip())
+    if status:
+        conditions.append("LOWER(CAST(status_code AS VARCHAR)) = LOWER(?)")
+        parameters.append(status.strip())
+    products = _normalized_pipeline_products(product)
+    if products:
+        placeholders = ", ".join("LOWER(?)" for _value in products)
+        conditions.append(
+            f"LOWER(CAST(product_code AS VARCHAR)) IN ({placeholders})"
+        )
+        parameters.extend(products)
     if company:
         conditions.append("LOWER(COALESCE(operator_name, '')) LIKE LOWER(?)")
         parameters.append(f"%{company.strip()}%")
@@ -2957,7 +3298,7 @@ def search_pipelines(
     data_dir: Path,
     *,
     status: str | None = None,
-    product: str | None = None,
+    product: str | list[str] | None = None,
     company: str | None = None,
     query: str | None = None,
     page: int = 1,
@@ -2996,11 +3337,14 @@ def search_pipelines(
     def equals(value: Any, expected: str | None) -> bool:
         return not expected or str(value or "").strip().casefold() == expected.strip().casefold()
 
+    products = {
+        value.casefold() for value in _normalized_pipeline_products(product)
+    }
     filtered = []
     for row in normalized_rows:
         if not equals(row.get("status_code"), status):
             continue
-        if not equals(row.get("product_code"), product):
+        if products and str(row.get("product_code") or "").strip().casefold() not in products:
             continue
         if company and company.strip().casefold() not in str(row.get("company") or "").casefold():
             continue
@@ -3025,7 +3369,7 @@ def pipeline_detail(
     *,
     history_page: int = 1,
     history_page_size: int = 50,
-    sample_limit: int = 10,
+    sample_limit: int | None = 10,
 ) -> dict[str, Any]:
     _require(data_dir, "pipeline_permit_segments")
     source_rows, warnings = _gdb_property_rows(
@@ -3071,6 +3415,8 @@ def pipeline_detail(
             "connections": [],
             "platform_matches": [],
             "approvals": [],
+            "flow_context": None,
+            "flow_coverage": None,
             "warnings": warnings,
         }
     permit_rows = _records(permits)
@@ -3114,6 +3460,10 @@ def pipeline_detail(
             """,
             [segment_number],
         )
+    else:
+        warnings.append(
+            f"Missing optional dataset: {DATASETS['pipeline_submittals']}"
+        )
     approvals = pd.DataFrame()
     if parquet_path(data_dir, "asset_approvals").is_file():
         approvals = duckdb_df(
@@ -3127,6 +3477,8 @@ def pipeline_detail(
             """,
             [segment_number],
         )
+    else:
+        warnings.append(f"Missing optional dataset: {DATASETS['asset_approvals']}")
     platform_matches = pd.DataFrame()
     if parquet_path(data_dir, "structures").is_file():
         conditions = []
@@ -3161,6 +3513,8 @@ def pipeline_detail(
                 """,
                 parameters,
             )
+    else:
+        warnings.append(f"Missing optional dataset: {DATASETS['structures']}")
     offset = (history_page - 1) * history_page_size
     submittal_rows = _records(submittals)
     submittal_offset = (history_page - 1) * history_page_size
@@ -3178,6 +3532,20 @@ def pipeline_detail(
             f"Pipeline source status {source_status} differs from latest permit "
             f"status {permit_status}; both are preserved with their source context."
         )
+    from well_research_flow import flow_context
+
+    flow, flow_coverage, flow_warnings = flow_context(
+        data_dir,
+        [
+            permit.get(f"{side}_lease_number")
+            for permit in permit_rows
+            for side in ("origin", "destination")
+        ],
+    )
+    warnings.extend(flow_warnings)
+    returned_connections = _asset_rows(connections, sample_limit)
+    returned_platform_matches = _asset_rows(platform_matches, sample_limit)
+    returned_approvals = _asset_rows(approvals, sample_limit)
     return {
         "segment": latest,
         "source_attributes": source_attributes,
@@ -3194,10 +3562,24 @@ def pipeline_detail(
             "page_size": history_page_size,
             "total_count": len(submittal_rows),
         },
-        "connections": top_rows(connections, None, sample_limit),
-        "platform_matches": top_rows(platform_matches, None, sample_limit),
-        "approvals": top_rows(approvals, None, sample_limit),
-        "warnings": warnings,
+        "connections": returned_connections,
+        "platform_matches": returned_platform_matches,
+        "approvals": returned_approvals,
+        "flow_context": flow,
+        "flow_coverage": flow_coverage,
+        "sampling": {
+            "sample_limit": sample_limit,
+            "connections": _asset_sample_metadata(
+                len(connections), len(returned_connections)
+            ),
+            "platform_matches": _asset_sample_metadata(
+                len(platform_matches), len(returned_platform_matches)
+            ),
+            "approvals": _asset_sample_metadata(
+                len(approvals), len(returned_approvals)
+            ),
+        },
+        "warnings": list(dict.fromkeys(warnings)),
     }
 
 
@@ -3320,6 +3702,20 @@ def raw_well_records(
             "warning": warning,
             "warnings": [warning],
         }
+    if dataset in {"eor_completions", "hydrocarbon_intervals"}:
+        _require(data_dir, "eor_main")
+        record_id = "SN_EOR_WELL_COMP" if dataset == "eor_completions" else "SN_HC_BEARING_INTVL"
+        projection = (
+            f"SELECT child.* FROM {parquet_sql(data_dir, key)} child "
+            f"WHERE child.SN_EOR_FK IN (SELECT SN_EOR FROM {parquet_sql(data_dir, 'eor_main')} "
+            "WHERE API_WELL_NUMBER = ?)"
+        )
+        total = int(duckdb_df(f"SELECT COUNT(*) AS n FROM ({projection})", [api_well_number]).iloc[0]["n"])
+        frame = duckdb_df(
+            f"{projection} ORDER BY child.{record_id} LIMIT ? OFFSET ?",
+            [api_well_number, page_size, (page - 1) * page_size],
+        )
+        return {"dataset": dataset, "rows": _records(frame), "page": page, "page_size": page_size, "total_count": total}
     if api_column:
         target = norm_api(api_well_number)
         frame = duckdb_df(
@@ -3661,6 +4057,31 @@ def build_dossier(
         sample_limit,
     )
     section_data["ownership"] = dict(section_data.get("lease_information", {}))
+    if not sections or "ownership" in sections:
+        from well_research_well_context import well_ownership
+        from well_research_flow import flow_context
+
+        ownership = well_ownership(data_dir, api_well_number, 1, sample_limit)
+        lease_numbers = [row["lease_number"] for row in ownership.get("lease_summary", []) if row.get("lease_number")]
+        flow_data, flow_coverage, flow_warnings = flow_context(data_dir, lease_numbers)
+        ownership["flow_context"] = flow_data
+        ownership["flow_coverage"] = flow_coverage
+        ownership["warnings"] = list(dict.fromkeys([*ownership.get("warnings", []), *flow_warnings]))
+        ownership["records"] = len(ownership.get("lease_summary", []))
+        section_data["ownership"] = ownership
+    if not sections or "production_streams" in sections or "production" in sections:
+        from well_research_production_queries import well_production
+
+        production = well_production(data_dir, api_well_number)
+        section_data["production_streams"] = {
+            "records": len(production.get("streams", [])),
+            "summary": production.get("summary"),
+            "streams": production.get("streams", []),
+            "warnings": production.get("warnings", []),
+        }
+        if "production" in section_data:
+            section_data["production"]["streams"] = production.get("streams", [])
+            section_data["production"]["warnings"] = production.get("warnings", [])
     section_data["trajectory"] = {
         "records": section_data.get("azimuth_dls", {}).get("records", 0),
         "stations": section_data.get("azimuth_dls", {}).get("sample", []),
@@ -3698,6 +4119,10 @@ def build_dossier(
         },
         "trajectory": section_data["trajectory"],
     }
+    if not sections or "wellbore_evidence" in sections:
+        from well_research_well_context import well_wellbore
+
+        section_data["wellbore_evidence"] = well_wellbore(data_dir, api_well_number)
     section_data["applications"] = applications
     section_data["permits"] = well_applications(
         data_dir,
@@ -3767,7 +4192,7 @@ def build_dossier(
     }
 
 
-def doctor(data_dir: Path) -> dict[str, Any]:
+def doctor(data_dir: Path, *, check_publication: bool = False) -> dict[str, Any]:
     datasets = []
     missing_required = []
     invalid_required = []
@@ -3799,12 +4224,59 @@ def doctor(data_dir: Path) -> dict[str, Any]:
         if spec["required"] and row["status"] == "invalid":
             invalid_required.append(key)
         datasets.append(row)
+    unregistered = sorted(
+        path.name for path in data_dir.glob("*.parquet")
+        if path.name not in set(DATASETS.values())
+    )
+    publication = None
+    if check_publication:
+        publication = publication_audit(data_dir)
     return {
         "data_dir": str(data_dir),
-        "ok": not missing_required and not invalid_required,
+        "ok": not missing_required and not invalid_required and (publication is None or publication["ok"]),
         "required_dataset_count": sum(bool(spec["required"]) for spec in DATASET_CATALOG.values()),
         "available_dataset_count": sum(row["status"] == "available" for row in datasets),
         "missing_required": missing_required,
         "invalid_required": invalid_required,
         "datasets": datasets,
+        "unregistered_parquet_files": unregistered,
+        "publication": publication,
     }
+
+
+def publication_audit(data_dir: Path) -> dict[str, Any]:
+    """Check an optional publication manifest without requiring an app installation."""
+    manifest = data_dir / "pipeline_manifest.json"
+    errors: list[str] = []
+    checked = 0
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("schema_version") != 1 or payload.get("status") != "success":
+            raise ValueError("Manifest must be schema version 1 with success status")
+        outputs = payload.get("outputs")
+        if not isinstance(outputs, list) or not payload.get("completed_at"):
+            raise ValueError("Manifest needs an output list and completion timestamp")
+        if payload.get("output_count") != len(outputs):
+            errors.append("Manifest output_count does not match its output list")
+        for output in outputs:
+            name = output.get("file") if isinstance(output, dict) else None
+            if not isinstance(name, str) or Path(name).name != name or not name.endswith(".parquet"):
+                errors.append(f"Invalid manifest Parquet name: {name}")
+                continue
+            path = (data_dir / name).resolve()
+            if path.parent != data_dir.resolve() or not path.is_file():
+                errors.append(f"Published file missing: {name}")
+                continue
+            try:
+                metadata = duckdb_df("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)])
+                count = int(duckdb_df("SELECT COUNT(*) AS n FROM read_parquet(?)", [str(path)]).iloc[0]["n"])
+                if count != output.get("rows") or path.stat().st_size != output.get("bytes"):
+                    errors.append(f"Rows or file size changed after publication: {name}")
+                if output.get("columns") != metadata["column_name"].tolist():
+                    errors.append(f"Columns changed after publication: {name}")
+                checked += 1
+            except Exception as error:
+                errors.append(f"Cannot validate {name}: {error}")
+    except (OSError, ValueError, TypeError) as error:
+        errors.append(str(error))
+    return {"ok": not errors, "checked_file_count": checked, "errors": errors}

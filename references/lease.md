@@ -1,6 +1,10 @@
 # Lease and Ownership
 
-Commands: `well dossier <api> --sections relationships,ownership`; `well lease-activity <api> <lease>`; `fields leases <field>`; `tables describe lease_owner`; `tables rank lease_owner assignment_pct`.
+Commands: `well ownership <api> --page 1 --page-size 200`; `well dossier <api> --sections relationships,ownership`; `well lease-activity <api> <lease>`; `fields leases <field>`; `flow <lease>`; `tables describe lease_owner`; `tables rank lease_owner assignment_pct`.
+
+Ownership returns full lease summaries/current owners, original auction context, and a page of assignment history per lease. Use `assignment_history_total_counts` to decide which later pages are needed; a page contains up to the requested size for each lease, not that size across all leases.
+
+Auction context reports sale/date, original bid amount and participants, bid per source area unit, and royalty as reported. Company names are chosen using participant/name effective dates. Historical bid participants are not evidence of current interests. Use the supplied unit metadata; do not guess the source representation of royalty or area.
 
 Sources: boreholes link surface/bottom lease-area-block; lease data supplies status/dates/royalty/production; designated-operator rows supply current percentages; owner/remark rows supply assignment and interest history; company data resolves names/numbers.
 

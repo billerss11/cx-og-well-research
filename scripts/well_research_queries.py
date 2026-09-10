@@ -374,18 +374,19 @@ def trajectory_analysis(
     data_dir: Path,
     api_well_number: str,
     min_step: float = 100.0,
-    limit: int = 100,
+    limit: int | None = None,
 ) -> dict[str, Any]:
-    _require(data_dir, "azimuth")
-    frame = duckdb_df(
-        f"""
-        SELECT * FROM {parquet_sql(data_dir, "azimuth")}
-        WHERE "API Number" = ?
-        ORDER BY MD
-        """,
-        [api_well_number],
-    )
-    return dls_analysis(frame, min_step, limit)
+    from well_research_trajectory import well_trajectory_analysis
+
+    if not 0 < min_step < float("inf"):
+        raise ValueError("Minimum MD spacing must be a positive finite value")
+    result = well_trajectory_analysis(data_dir, api_well_number, min_step)
+    total = len(result["rows"])
+    if limit is not None:
+        result["rows"] = result["rows"][:limit]
+    result["row_count"] = total
+    result["truncated"] = len(result["rows"]) < total
+    return result
 
 
 def casing_versions(data_dir: Path, api_well_number: str) -> dict[str, Any]:
@@ -760,7 +761,11 @@ def field_trajectory_comparison(
                    TRIM(FIELD) AS field_code,
                    WELL_TYPE_CODE AS well_type,
                    BOREHOLE_STAT_CD AS status,
-                   WATER_DEPTH AS water_depth_ft
+                   WATER_DEPTH AS water_depth_ft,
+                   WELL_BP_ST_KICKOFF_MD AS kickoff_md_ft,
+                   SURF_LATITUDE AS surface_latitude,
+                   SURF_LONGITUDE AS surface_longitude,
+                   NULLIF(TRIM(WELL_NAME_SUFFIX), '') AS well_name_suffix
             FROM {parquet_sql(data_dir, "boreholes")}
             WHERE UPPER(TRIM(FIELD)) IN ({field_marks})
               AND TRIM(API_WELL_NUMBER) IN ({api_marks})
@@ -781,7 +786,9 @@ def field_trajectory_comparison(
                    survey.MD AS measured_depth_ft,
                    survey.TVD AS tvd_ft,
                    survey."Deviation Angle" AS inclination_deg,
-                   survey.Azimuth AS azimuth_deg
+                   survey.Azimuth AS azimuth_deg,
+                   survey.Latitude AS latitude,
+                   survey.Longitude AS longitude
             FROM {parquet_sql(data_dir, "azimuth")} AS survey
             JOIN selected ON survey."API Number" = selected.API_WELL_NUMBER
             ORDER BY api_well_number, measured_depth_ft NULLS LAST
@@ -792,12 +799,14 @@ def field_trajectory_comparison(
     by_well: dict[str, list[dict[str, Any]]] = {}
     for station in trajectory:
         api = str(station.pop("api_well_number"))
-        station["is_artificial_origin"] = False
         by_well.setdefault(api, []).append(station)
     for well in wells:
         stations = by_well.get(str(well["api_well_number"]), [])
-        if stations and (stations[0]["measured_depth_ft"] or 0) > 0:
-            stations.insert(0, {"measured_depth_ft": 0.0, "tvd_ft": 0.0, "inclination_deg": 0.0, "azimuth_deg": 0.0, "is_artificial_origin": True})
+        first_md = stations[0]["measured_depth_ft"] if stations else None
+        well["first_source_md_ft"] = first_md
+        well["trajectory_coverage"] = (
+            "no_stations" if not stations else "from_datum" if first_md == 0 else "starts_after_datum"
+        )
         well["trajectory"] = stations
     structure_marks = ", ".join("?" for _ in resolved)
     structures = _records(
@@ -813,7 +822,9 @@ def field_trajectory_comparison(
                    INSTALL_DATE AS install_date,
                    REMOVAL_DATE AS removal_date,
                    MANNED_24_HR_FL AS manned_24_hour_flag,
-                   WATER_DEPTH AS water_depth_ft
+                   WATER_DEPTH AS water_depth_ft,
+                   LATITUDE AS latitude,
+                   LONGITUDE AS longitude
             FROM {parquet_sql(data_dir, "structures")}
             WHERE UPPER(TRIM(FIELD_NAME_CODE)) IN ({structure_marks})
             ORDER BY field_code, structure_name, structure_number

@@ -122,8 +122,8 @@ def test_exact_and_fuzzy_well_search_match_backend():
         ("MADSN", "fuzzy", 70, True),
     ]
     for query, match_mode, threshold, partial in cases:
-        backend_rows, backend_total = backend.search(
-            query,
+        backend_rows, backend_total, _batch = backend.search(
+            [query],
             1,
             10,
             "api_well_number",
@@ -155,7 +155,7 @@ def test_exact_and_fuzzy_evidence_search_match_backend():
     ]
     for query, match_mode, threshold, partial in cases:
         backend_result = backend.search_evidence(
-            query,
+            [query],
             1,
             10,
             match_mode,
@@ -178,8 +178,9 @@ def test_exact_and_fuzzy_evidence_search_match_backend():
 
 def test_production_comparison_matches_backend_stream():
     backend = WellRepository(DATA_DIR).production(PRODUCTION_API)
-    skill = production_comparison(DATA_DIR, [PRODUCTION_API], "well", 1_000)
-    assert skill["totals"]["series_count"] == len(backend["streams"])
+    skill = production_comparison(DATA_DIR, [PRODUCTION_API], "well")
+    assert skill["totals"]["series_count"] == 1
+    assert not skill["series"][0]["truncated"]
     assert normalized(skill["series"][0]["summary"]) == normalized(backend["summary"])
     assert normalized(skill["series"][0]["rows"]) == normalized(backend["rows"])
 

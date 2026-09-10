@@ -32,7 +32,6 @@ from well_research_current import (
     field_options,
     pipeline_detail,
     platform_detail,
-    production_comparison,
     provenance,
     raw_well_records,
     search_approvals,
@@ -67,6 +66,11 @@ from well_research_queries import (
     well_war_record,
 )
 from well_research_settings import resolve_data_dir, save_data_dir
+from well_research_production_queries import well_production, production_comparison
+from well_research_well_context import COVERAGE_DATASETS, well_data_coverage, well_ownership, well_wellbore
+from well_research_trajectory import well_trajectory
+from well_research_flow import flow_context
+from well_research_dashboard import dashboard
 
 
 SCHEMA_VERSION = 1
@@ -95,6 +99,7 @@ EXCLUDED_MAP_FIELD_PARTS = (
 BATCH_WELL_SECTIONS = (
     "summary",
     "availability",
+    "data-coverage",
     "relationships",
     "ownership",
     "production",
@@ -108,6 +113,38 @@ BATCH_WELL_SECTIONS = (
     "documents",
     "timeline",
 )
+
+
+FLOW_DATASETS = [
+    "mcp_flow_area_blocks", "mcp_flow_lease_operators", "mcp_flow_lease_units",
+    "mcp_flow_measurement_locations", "mcp_flow_systems",
+]
+OWNERSHIP_DATASETS = [
+    "boreholes", "lease_data", "lease_owner", "lease_owner_designated_operator",
+    "lease_owner_remarks", "company_all", "lease_auction_leases", "lease_auction_bids",
+    *FLOW_DATASETS,
+]
+WELLBORE_DATASETS = [
+    "eor_main", "eor_completions", "eor_geomarkers", "bhp", "eor_perf",
+    "eor_hydrocarbon_intervals", "eor_hcbearing_completions", "open_hole_runs",
+    "open_hole_tools", "war_main",
+]
+
+
+class SampleLimitAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.sample_limit_explicit = True
+
+
+def _detail_limit(args: argparse.Namespace) -> int | None:
+    return args.sample_limit if getattr(args, "sample_limit_explicit", False) else None
+
+
+def _production_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--date-from")
+    parser.add_argument("--date-to")
+    parser.add_argument("--trim-inactive", action="store_true")
 
 
 def _bounded_int(minimum: int, maximum: int) -> Callable[[str], int]:
@@ -156,7 +193,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--sample-limit", type=_bounded_int(1, 100), default=10)
+    parser.add_argument("--sample-limit", type=_bounded_int(1, 100), default=10, action=SampleLimitAction)
+    parser.set_defaults(sample_limit_explicit=False)
     commands = parser.add_subparsers(dest="group", required=True)
 
     configure = commands.add_parser(
@@ -164,7 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save the CX Parquet data folder for this machine.",
     )
     configure.add_argument("path", type=Path)
-    commands.add_parser("doctor", help="Validate required and optional data contracts.")
+    doctor_parser = commands.add_parser("doctor", help="Validate required and optional data contracts.")
+    doctor_parser.add_argument("--publication", action="store_true", help="Also check the published manifest against its Parquet files.")
+    dashboard_parser = commands.add_parser("dashboard", help="Retrieve numeric Gulf-wide statistics.")
+    dashboard_parser.add_argument("section", nargs="?", default="all", choices=["all", "overview", "wells", "production", "pipelines", "platforms", "applications", "decommissioning"])
+    flow_parser = commands.add_parser("flow", help="Reported production-flow context for lease numbers.")
+    flow_parser.add_argument("lease_numbers", nargs="+")
 
     wells = commands.add_parser("wells")
     wells_commands = wells.add_subparsers(dest="action", required=True)
@@ -260,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
         "summary",
         "identity",
         "availability",
+        "data-coverage",
         "relationships",
         "ownership",
         "production",
@@ -268,6 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         section_parser = well_commands.add_parser(section)
         section_parser.add_argument("api_well_number", type=_api)
+        if section == "ownership":
+            section_parser.add_argument("--page", "--history-page", type=_bounded_int(1, 1_000_000), default=1)
+            section_parser.add_argument("--page-size", "--history-page-size", type=_bounded_int(1, 200), default=50)
+        if section == "production":
+            _production_options(section_parser)
+            section_parser.add_argument("--completion")
+            section_parser.add_argument("--interval")
+            section_parser.add_argument("--product")
     trajectory_analysis_parser = well_commands.add_parser("trajectory-analysis")
     trajectory_analysis_parser.add_argument("api_well_number", type=_api)
     trajectory_analysis_parser.add_argument("--min-step", type=float, default=100.0)
@@ -351,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["well", "completion", "product", "interval"],
         default="well",
     )
+    _production_options(production_compare)
 
     approvals = commands.add_parser("approvals")
     approvals_commands = approvals.add_subparsers(dest="action", required=True)
@@ -386,7 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline_search = pipeline_commands.add_parser("search")
     pipeline_search.add_argument("--query")
     pipeline_search.add_argument("--status")
-    pipeline_search.add_argument("--product")
+    pipeline_search.add_argument("--product", action="append", help="Product code; repeat or use comma-separated codes for OR matching.")
     pipeline_search.add_argument("--company")
     pipeline_search.add_argument("--page", type=_bounded_int(1, 1_000_000), default=1)
     pipeline_search.add_argument("--page-size", type=_bounded_int(1, 100), default=50)
@@ -439,6 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     decom_authorities.add_argument("--type", dest="authority_type", choices=["LSE", "ROW", "RUE"])
     decom_authorities.add_argument("--area")
     decom_authorities.add_argument("--block")
+    decom_authorities.add_argument("--scope", choices=["all", "actionable", "empty"], default="all")
     decom_authorities.add_argument("--page", type=_bounded_int(1, 1_000_000), default=1)
     decom_authorities.add_argument("--page-size", type=_bounded_int(1, 100), default=50)
     decom_authority = decommissioning_commands.add_parser("authority")
@@ -510,9 +564,9 @@ def _envelope(
 ) -> dict[str, Any]:
     coverage_rows = coverage(data_dir, datasets)
     automatic_warnings = [
-        f"Missing optional dataset: {row['source']}; coverage is partial."
+        f"Missing {'optional ' if not row['required'] else ''}dataset: {row['source']}; coverage is partial."
         for row in coverage_rows
-        if row["status"] == "missing" and not row["required"]
+        if row["status"] == "missing"
     ]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -629,6 +683,9 @@ def _dossier_datasets(sections: list[str] | None) -> list[str]:
             key for key, _ in RAW_DATASETS.values()
         },
     }
+    groups["ownership"] = set(OWNERSHIP_DATASETS)
+    groups["wellbore_evidence"] = set(WELLBORE_DATASETS)
+    groups["production_streams"] = {"production", "boreholes"}
     selected = {"boreholes"}
     for section in sections:
         selected.update(groups.get(section, {section} if section in DATASET_CATALOG else set()))
@@ -639,6 +696,7 @@ def _batch_datasets(section: str) -> list[str]:
     mapping = {
         "summary": ["boreholes", "war_main"],
         "availability": _dossier_datasets(None),
+        "data-coverage": list(COVERAGE_DATASETS),
         "relationships": ["boreholes", "company_all", "lease_data", "structures"],
         "production": ["production", "boreholes"],
         "applications": ["apd_main", "apm_applications", "application_attachments"],
@@ -720,7 +778,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     data_dir = resolve_data_dir(args.data_dir)
 
     if args.group == "doctor":
-        data = doctor(data_dir)
+        data = doctor(data_dir, check_publication=args.publication)
         result = _envelope(
             "doctor",
             {"data_dir": str(data_dir)},
@@ -731,6 +789,33 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             join_identifier="Dataset-specific contracts",
         )
         return result, 0 if data["ok"] else 3
+
+    if args.group == "flow":
+        data, flow_coverage, warnings = flow_context(data_dir, args.lease_numbers)
+        result = _envelope(
+            "flow", {"lease_numbers": args.lease_numbers}, data,
+            data_dir=data_dir, datasets=FLOW_DATASETS,
+            source_family="BSEE MCP production-flow context",
+            join_identifier="Normalized lease number; measurement location and commingling system identifiers",
+            warnings=warnings,
+        )
+        result["coverage"].append(flow_coverage)
+        return result, 0
+
+    if args.group == "dashboard":
+        result_data = dashboard(data_dir, args.section)
+        data, source_coverage, warnings = result_data
+        result = _envelope(
+            f"dashboard.{args.section}", {"section": args.section}, data,
+            data_dir=data_dir,
+            datasets=["boreholes", "wellpath_metrics", "production", "pipeline_permit_segments", "structures", "apd_main", "apm_applications", "decom_totals"],
+            source_family="BSEE Gulf-wide analytical statistics",
+            join_identifier="Dataset-specific IDs; distinct Gulf APIs; unique pipeline segments",
+            units={"depth": "ft", "pipeline_length": "km", "oil_and_water": "bbl", "gas": "Mcf", "cost": "USD"},
+            warnings=warnings,
+        )
+        result["coverage"] = source_coverage
+        return result, 0
 
     if command == "wells.search":
         data = search_wells(
@@ -775,7 +860,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             query,
             data,
             data_dir=data_dir,
-            datasets=["boreholes", "structures", "war_main", "war_text", "attachments"],
+            datasets=list(dict.fromkeys(["boreholes", "structures", "war_text", "attachments", *COVERAGE_DATASETS])),
             source_family="BSEE well, structure, WAR, and attachment data",
             join_identifier="API_WELL_NUMBER; SN_WAR; surface location structure match",
             units={
@@ -1052,6 +1137,16 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             warnings=_section_warnings(data),
         ), 0
 
+    if command == "well.data-coverage":
+        data = well_data_coverage(data_dir, [args.api_well_number]).get(args.api_well_number)
+        return _envelope(
+            command, {"api_well_number": args.api_well_number}, data,
+            data_dir=data_dir, datasets=list(COVERAGE_DATASETS),
+            source_family="BSEE evidence availability by category",
+            join_identifier="API well number and linked source record identifiers",
+            warnings=_section_warnings(data),
+        ), 0
+
     if command == "well.relationships":
         data = well_relationships(data_dir, args.api_well_number, args.sample_limit)
         return _envelope(
@@ -1067,15 +1162,19 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ), 0
 
     if command == "well.production":
-        data = production_comparison(
+        data = well_production(
             data_dir,
-            [args.api_well_number],
-            "well",
-            args.sample_limit,
+            args.api_well_number,
+            date_from=args.date_from,
+            date_to=args.date_to,
+            trim_inactive=getattr(args, "trim_inactive", False),
+            completion=getattr(args, "completion", None),
+            interval=getattr(args, "interval", None),
+            product=getattr(args, "product", None),
         )
         return _envelope(
             command,
-            {"api_well_number": args.api_well_number},
+            {"api_well_number": args.api_well_number, "date_from": args.date_from, "date_to": args.date_to},
             data,
             data_dir=data_dir,
             datasets=["production", "boreholes"],
@@ -1089,6 +1188,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "gas_mcfpd": "Mcf/day",
                 "water_bpd": "bbl/day",
             },
+            warnings=_section_warnings(data),
         ), 0
 
     if command in {
@@ -1101,25 +1201,34 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "well.trajectory": "trajectory",
             "well.wellbore": "wellbore_evidence",
         }[command]
-        dossier_data = build_dossier(
-            data_dir,
-            args.api_well_number,
-            args.sample_limit,
-            sections=[section_name],
-        )
-        data = dossier_data["sections"][section_name]
+        if command == "well.ownership":
+            data = well_ownership(data_dir, args.api_well_number, args.page, args.page_size)
+            leases = [row["lease_number"] for row in data.get("lease_summary", []) if row.get("lease_number")]
+            flow_data, flow_coverage, flow_warnings = flow_context(data_dir, leases)
+            data["flow_context"] = flow_data
+            data["flow_coverage"] = flow_coverage
+            data["warnings"] = list(dict.fromkeys([*data.get("warnings", []), *flow_warnings]))
+            datasets = OWNERSHIP_DATASETS
+        elif command == "well.trajectory":
+            data = well_trajectory(data_dir, args.api_well_number)
+            datasets = ["azimuth", "wellpath_metrics"]
+        else:
+            data = well_wellbore(data_dir, args.api_well_number)
+            datasets = WELLBORE_DATASETS
         return _envelope(
             command,
             {
                 "api_well_number": args.api_well_number,
-                "sample_limit": args.sample_limit,
+                "page": getattr(args, "page", None),
+                "page_size": getattr(args, "page_size", None),
             },
             data,
             data_dir=data_dir,
-            datasets=_dossier_datasets([section_name]),
+            datasets=datasets,
             source_family="BSEE sources used by the selected well section",
             join_identifier="API well number plus source serial identifiers",
             warnings=_section_warnings(data),
+            units={"depth": "ft", "auction_bid": "USD", "interest": "percent"} if command == "well.ownership" else {"depth": "ft"},
         ), 0
 
     if command == "well.trajectory-analysis":
@@ -1127,7 +1236,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir,
             args.api_well_number,
             min_step=args.min_step,
-            limit=args.sample_limit,
+            limit=_detail_limit(args),
         )
         return _envelope(
             command,
@@ -1538,11 +1647,14 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir,
             values,
             args.group_by,
-            args.sample_limit,
+            _detail_limit(args),
+            date_from=args.date_from,
+            date_to=args.date_to,
+            trim_inactive=args.trim_inactive,
         )
         return _envelope(
             command,
-            {"api_well_numbers": values, "group_by": args.group_by},
+            {"api_well_numbers": values, "group_by": args.group_by, "date_from": args.date_from, "date_to": args.date_to, "trim_inactive": args.trim_inactive},
             data,
             data_dir=data_dir,
             datasets=["production", "boreholes"],
@@ -1622,7 +1734,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir,
             args.complex_id,
             args.structure_number,
-            args.sample_limit,
+            _detail_limit(args),
         )
         return _envelope(
             command,
@@ -1634,9 +1746,11 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "platform_approvals",
                 "platform_removals",
                 "asset_approvals",
+                "platform_authority_history", "platform_incidents", "platform_incident_counts",
+                "platform_leases", "platform_right_of_ways", "platform_right_of_use_easements",
             ],
-            source_family="BSEE platform source attributes, approvals, and removals",
-            join_identifier="COMPLEX_ID_NUM plus STRUCTURE_NUMBER; exact location/name approvals",
+            source_family="BSEE platform attributes, approvals, authority and INC history",
+            join_identifier="Complex + structure; unique lease/location/name approval match",
             warnings=_section_warnings(data),
         ), 0
 
@@ -1672,7 +1786,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             args.segment_number,
             history_page=args.history_page,
             history_page_size=args.history_page_size,
-            sample_limit=args.sample_limit,
+            sample_limit=_detail_limit(args),
         )
         return _envelope(
             command,
@@ -1684,6 +1798,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "pipeline_submittals",
                 "structures",
                 "asset_approvals",
+                *FLOW_DATASETS,
             ],
             source_family="BSEE pipeline source attributes, permits, submittals, structures, and approvals",
             join_identifier="segment_number and exact endpoint keys",
@@ -1783,6 +1898,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             authority_type=args.authority_type,
             area=args.area,
             block=args.block,
+            scope=args.scope,
         )
         return _envelope(
             command,

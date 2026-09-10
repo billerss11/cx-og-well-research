@@ -45,21 +45,21 @@ def _inventory_cte(data_dir: Path) -> str:
                      AND LOWER(TRIM(RUE_NUMBER)) NOT IN ('nan', '<na>') THEN 'RUE'
                 END AS authority_type,
                 COALESCE(
-                    NULLIF(NULLIF(LOWER(TRIM(LEASE_NUMBER)), 'nan'), '<na>'),
-                    NULLIF(NULLIF(LOWER(TRIM(ROW_NUMBER)), 'nan'), '<na>'),
-                    NULLIF(NULLIF(LOWER(TRIM(RUE_NUMBER)), 'nan'), '<na>')
+                    NULLIF(NULLIF(NULLIF(LOWER(TRIM(LEASE_NUMBER)), ''), 'nan'), '<na>'),
+                    NULLIF(NULLIF(NULLIF(LOWER(TRIM(ROW_NUMBER)), ''), 'nan'), '<na>'),
+                    NULLIF(NULLIF(NULLIF(LOWER(TRIM(RUE_NUMBER)), ''), 'nan'), '<na>')
                 ) AS normalized_authority_number,
                 COALESCE(
-                    NULLIF(NULLIF(TRIM(LEASE_NUMBER), 'nan'), '<NA>'),
-                    NULLIF(NULLIF(TRIM(ROW_NUMBER), 'nan'), '<NA>'),
-                    NULLIF(NULLIF(TRIM(RUE_NUMBER), 'nan'), '<NA>')
+                    NULLIF(NULLIF(NULLIF(TRIM(LEASE_NUMBER), ''), 'nan'), '<NA>'),
+                    NULLIF(NULLIF(NULLIF(TRIM(ROW_NUMBER), ''), 'nan'), '<NA>'),
+                    NULLIF(NULLIF(NULLIF(TRIM(RUE_NUMBER), ''), 'nan'), '<NA>')
                 ) AS authority_number,
                 NULLIF(NULLIF(TRIM(LEASE_STATUS_CD), ''), 'nan') AS lease_status,
                 BLK_MAX_WTR_DPTH AS max_water_depth_m,
                 CASE TRIM(PA_ADJUSTMENT_FL) WHEN 'Y' THEN TRUE WHEN 'N' THEN FALSE END AS pa_adjustment,
                 NULLIF(NULLIF(TRIM(AREA_CODE), ''), 'nan') AS area_code,
                 NULLIF(NULLIF(TRIM(BLOCK_NUMBER), ''), 'nan') AS block_number,
-                NULLIF(TRIM(UPDATED_DATE), '') AS updated_date,
+                NULLIF(TRIM(CAST(UPDATED_DATE AS VARCHAR)), '') AS updated_date,
                 COALESCE(WELL_INST_DCOM_COUNT, 0) AS installed_wells,
                 COALESCE(WELL_PRP_DCOM_COUNT, 0) AS proposed_wells,
                 COALESCE(PTFRM_INST_DCOM_COUNT, 0) AS installed_platforms,
@@ -88,6 +88,7 @@ def authority_search(
     authority_type: str | None = None,
     area: str | None = None,
     block: str | None = None,
+    scope: str = "all",
 ) -> dict[str, Any]:
     _require(data_dir, "decom_estimates", "decom_totals")
     conditions: list[str] = []
@@ -115,6 +116,12 @@ def authority_search(
             + ")"
         )
         parameters.extend(location_parameters)
+    if scope not in {"all", "actionable", "empty"}:
+        raise ValueError("Authority scope must be all, actionable, or empty")
+    if scope == "actionable":
+        conditions.append("(a.has_cost_estimate OR a.installed_asset_count + a.proposed_asset_count > 0)")
+    elif scope == "empty":
+        conditions.append("(NOT a.has_cost_estimate AND a.installed_asset_count + a.proposed_asset_count = 0)")
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     cte = f"""
         WITH {_inventory_cte(data_dir)},
@@ -146,7 +153,17 @@ def authority_search(
             FROM {parquet_sql(data_dir, "decom_totals")}
             GROUP BY authority_type, normalized_authority_number
         ),
-        filtered AS (SELECT a.* FROM authorities a {where})
+        enriched AS (
+            SELECT a.*, COALESCE(i.area_codes, []) AS area_codes,
+                   COALESCE(i.location_count, 0) AS location_count,
+                   COALESCE(i.installed_asset_count, 0) AS installed_asset_count,
+                   COALESCE(i.proposed_asset_count, 0) AS proposed_asset_count,
+                   COALESCE(t.has_cost_estimate, FALSE) AS has_cost_estimate
+            FROM authorities a
+            LEFT JOIN inventory_summary i USING (authority_type, normalized_authority_number)
+            LEFT JOIN total_summary t USING (authority_type, normalized_authority_number)
+        ),
+        filtered AS (SELECT a.* FROM enriched a {where})
     """
     total = duckdb_df(f"{cte} SELECT COUNT(*) AS total_count FROM filtered", parameters)
     rows = _records(
@@ -154,15 +171,13 @@ def authority_search(
             f"""
             {cte}
             SELECT f.authority_type, f.authority_number,
-                   COALESCE(i.area_codes, []) AS area_codes,
-                   COALESCE(i.location_count, 0) AS location_count,
-                   COALESCE(i.installed_asset_count, 0) AS installed_asset_count,
-                   COALESCE(i.proposed_asset_count, 0) AS proposed_asset_count,
-                   COALESCE(t.has_cost_estimate, FALSE) AS has_cost_estimate
+                   f.area_codes, f.location_count, f.installed_asset_count,
+                   f.proposed_asset_count, f.has_cost_estimate
             FROM filtered f
-            LEFT JOIN inventory_summary i USING (authority_type, normalized_authority_number)
-            LEFT JOIN total_summary t USING (authority_type, normalized_authority_number)
-            ORDER BY f.authority_type, f.authority_number
+            ORDER BY (f.has_cost_estimate OR f.installed_asset_count + f.proposed_asset_count > 0) DESC,
+                     f.has_cost_estimate DESC,
+                     f.installed_asset_count + f.proposed_asset_count DESC,
+                     f.authority_type, f.authority_number
             LIMIT ? OFFSET ?
             """,
             [*parameters, page_size, (page - 1) * page_size],

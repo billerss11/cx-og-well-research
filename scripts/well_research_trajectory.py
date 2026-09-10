@@ -149,3 +149,255 @@ def standard_wellpath_metrics(points: pd.DataFrame) -> dict[str, Any]:
         "delta_northing_ft": dy,
         "coordinate_basis": basis,
     }
+
+
+def _trajectory_dataset(data_dir: Path, filename: str) -> str:
+    path = data_dir / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing trajectory dataset: {filename}")
+    return path.as_posix().replace("'", "''")
+
+
+def _trajectory_rows(sql: str, parameters: list[Any]) -> list[dict[str, Any]]:
+    return to_jsonable(duckdb_df(sql, parameters).to_dict(orient="records"))
+
+
+def well_trajectory(data_dir: Path, api_well_number: str) -> dict[str, Any]:
+    trajectory = _trajectory_dataset(data_dir, "df_azimuth.parquet")
+    metrics = _trajectory_dataset(data_dir, "df_wellpath_metrics.parquet")
+    rows = _trajectory_rows(
+        f"""
+        SELECT
+            MD AS measured_depth_ft,
+            TVD AS tvd_ft,
+            "Deviation Angle" AS inclination_deg,
+            Azimuth AS azimuth_deg,
+            easting AS easting_ft,
+            northing AS northing_ft,
+            Latitude AS latitude,
+            Longitude AS longitude
+        FROM read_parquet('{trajectory}')
+        WHERE "API Number" = ?
+        ORDER BY MD
+        """,
+        [api_well_number],
+    )
+    metric_rows = _trajectory_rows(
+        f"""
+        SELECT
+            calc_trajectory_type AS trajectory_type,
+            calc_max_inclination_deg AS max_inclination_deg,
+            calc_max_horizontal_departure_ft AS max_departure_ft,
+            calc_max_dls_deg_per_100ft AS max_dls_deg_per_100ft,
+            metric_status,
+            metric_version
+        FROM read_parquet('{metrics}')
+        WHERE "API Number" = ?
+        LIMIT 1
+        """,
+        [api_well_number],
+    )
+    return {"metrics": metric_rows[0] if metric_rows else None, "rows": rows}
+
+
+def well_trajectory_analysis(
+    data_dir: Path,
+    api_well_number: str,
+    minimum_md_spacing_ft: float = 100.0,
+) -> dict[str, Any]:
+    trajectory = _trajectory_dataset(data_dir, "df_azimuth.parquet")
+    source_rows = _trajectory_rows(
+        f"""
+        SELECT
+            MD AS measured_depth_ft,
+            TVD AS source_tvd_ft,
+            "Deviation Angle" AS inclination_deg,
+            Azimuth AS azimuth_deg,
+            easting AS source_easting_ft,
+            northing AS source_northing_ft,
+            Latitude AS latitude,
+            Longitude AS longitude
+        FROM read_parquet('{trajectory}')
+        WHERE "API Number" = ?
+          AND MD IS NOT NULL
+          AND "Deviation Angle" IS NOT NULL
+          AND Azimuth IS NOT NULL
+        ORDER BY MD
+        """,
+        [api_well_number],
+    )
+
+    analyzed_rows: list[dict[str, Any]] = []
+    for row in source_rows:
+        if not analyzed_rows:
+            analyzed_rows.append(row)
+            continue
+        previous_md = analyzed_rows[-1]["measured_depth_ft"]
+        current_md = row["measured_depth_ft"]
+        if current_md - previous_md >= minimum_md_spacing_ft:
+            analyzed_rows.append(row)
+    if source_rows and analyzed_rows[-1] is not source_rows[-1]:
+        if source_rows[-1]["measured_depth_ft"] > analyzed_rows[-1][
+            "measured_depth_ft"
+        ]:
+            analyzed_rows.append(source_rows[-1])
+
+    result_rows: list[dict[str, Any]] = []
+    calculated_easting = 0.0
+    calculated_northing = 0.0
+    calculated_tvd = 0.0
+    source_origin_easting = (
+        analyzed_rows[0].get("source_easting_ft")
+        if analyzed_rows
+        else None
+    )
+    source_origin_northing = (
+        analyzed_rows[0].get("source_northing_ft")
+        if analyzed_rows
+        else None
+    )
+
+    for index, source_row in enumerate(analyzed_rows):
+        dls = None
+        if index:
+            previous = analyzed_rows[index - 1]
+            delta_md = (
+                source_row["measured_depth_ft"]
+                - previous["measured_depth_ft"]
+            )
+            if delta_md > 0:
+                inclination_1 = math.radians(previous["inclination_deg"])
+                inclination_2 = math.radians(
+                    source_row["inclination_deg"]
+                )
+                azimuth_1 = math.radians(previous["azimuth_deg"])
+                azimuth_2 = math.radians(source_row["azimuth_deg"])
+                cosine_dogleg = (
+                    math.cos(inclination_1) * math.cos(inclination_2)
+                    + math.sin(inclination_1)
+                    * math.sin(inclination_2)
+                    * math.cos(azimuth_2 - azimuth_1)
+                )
+                dogleg = math.acos(
+                    max(-1.0, min(1.0, cosine_dogleg))
+                )
+                ratio_factor = (
+                    1.0
+                    if abs(dogleg) < 1e-12
+                    else 2.0 / dogleg * math.tan(dogleg / 2.0)
+                )
+                calculated_northing += (
+                    delta_md
+                    / 2.0
+                    * (
+                        math.sin(inclination_1) * math.cos(azimuth_1)
+                        + math.sin(inclination_2)
+                        * math.cos(azimuth_2)
+                    )
+                    * ratio_factor
+                )
+                calculated_easting += (
+                    delta_md
+                    / 2.0
+                    * (
+                        math.sin(inclination_1) * math.sin(azimuth_1)
+                        + math.sin(inclination_2)
+                        * math.sin(azimuth_2)
+                    )
+                    * ratio_factor
+                )
+                calculated_tvd += (
+                    delta_md
+                    / 2.0
+                    * (
+                        math.cos(inclination_1)
+                        + math.cos(inclination_2)
+                    )
+                    * ratio_factor
+                )
+                dls = math.degrees(dogleg) * 100.0 / delta_md
+
+        source_easting = source_row.get("source_easting_ft")
+        source_northing = source_row.get("source_northing_ft")
+        relative_source_easting = (
+            source_easting - source_origin_easting
+            if source_easting is not None
+            and source_origin_easting is not None
+            else None
+        )
+        relative_source_northing = (
+            source_northing - source_origin_northing
+            if source_northing is not None
+            and source_origin_northing is not None
+            else None
+        )
+        position_delta = (
+            math.hypot(
+                calculated_easting - relative_source_easting,
+                calculated_northing - relative_source_northing,
+            )
+            if relative_source_easting is not None
+            and relative_source_northing is not None
+            else None
+        )
+        result_rows.append(
+            {
+                **source_row,
+                "source_relative_easting_ft": relative_source_easting,
+                "source_relative_northing_ft": relative_source_northing,
+                "calculated_tvd_ft": calculated_tvd,
+                "calculated_easting_ft": calculated_easting,
+                "calculated_northing_ft": calculated_northing,
+                "dls_deg_per_100ft": dls,
+                "position_delta_ft": position_delta,
+            }
+        )
+
+    source_departures = [
+        math.hypot(
+            row["source_relative_easting_ft"],
+            row["source_relative_northing_ft"],
+        )
+        for row in result_rows
+        if row["source_relative_easting_ft"] is not None
+        and row["source_relative_northing_ft"] is not None
+    ]
+    calculated_departures = [
+        math.hypot(
+            row["calculated_easting_ft"],
+            row["calculated_northing_ft"],
+        )
+        for row in result_rows
+    ]
+    dls_values = [
+        row["dls_deg_per_100ft"]
+        for row in result_rows
+        if row["dls_deg_per_100ft"] is not None
+    ]
+    position_deltas = [
+        row["position_delta_ft"]
+        for row in result_rows
+        if row["position_delta_ft"] is not None
+    ]
+    return {
+        "minimum_md_spacing_ft": minimum_md_spacing_ft,
+        "summary": {
+            "source_station_count": len(source_rows),
+            "analyzed_station_count": len(result_rows),
+            "source_max_departure_ft": (
+                max(source_departures) if source_departures else None
+            ),
+            "calculated_max_departure_ft": (
+                max(calculated_departures)
+                if calculated_departures
+                else None
+            ),
+            "max_position_delta_ft": (
+                max(position_deltas) if position_deltas else None
+            ),
+            "max_dls_deg_per_100ft": (
+                max(dls_values) if dls_values else None
+            ),
+        },
+        "rows": result_rows,
+    }

@@ -44,15 +44,14 @@ EXCLUDED_MAP_KEY_PARTS = (
 )
 
 
-def run_cli(arguments: list[str], *, data_dir=DATA_DIR) -> subprocess.CompletedProcess[str]:
+def run_cli(arguments: list[str], *, data_dir=DATA_DIR, sample_limit=1) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             sys.executable,
             str(CLI),
             "--data-dir",
             str(data_dir),
-            "--sample-limit",
-            "1",
+            *(["--sample-limit", str(sample_limit)] if sample_limit is not None else []),
             *arguments,
         ],
         capture_output=True,
@@ -79,6 +78,9 @@ def assert_no_map_payload_keys(value):
     "arguments,expected_command",
     [
         (["doctor"], "doctor"),
+        (["dashboard", "all"], "dashboard.all"),
+        (["flow", "00310"], "flow"),
+        (["well", "data-coverage", "608054000500"], "well.data-coverage"),
         (["wells", "search", "608054000500", "--page-size", "1"], "wells.search"),
         (["evidence", "search", "stuck pipe", "--page-size", "1"], "evidence.search"),
         (["evidence", "detail", "608044019701", "stuck pipe", "--page-size", "1"], "evidence.detail"),
@@ -284,8 +286,51 @@ def test_selected_dossier_reports_focused_coverage():
     )
     assert "coverage_scope" in result["provenance"]["derived_fields"]
     assert {row["family"] for row in result["coverage"]}.issubset(
-        {"wells", "platforms", "leases", "companies", "applications", "regulatory", "wellbore", "trajectory", "approvals", "decommissioning"}
+        {"wells", "platforms", "leases", "companies", "applications", "regulatory", "wellbore", "trajectory", "approvals", "decommissioning", "production_flow"}
     )
+    assert "df_mcp_flow_lease_units.parquet" in {row["source"] for row in result["coverage"]}
+
+
+def test_complete_comparison_is_default_and_date_window_keeps_lifetime_totals():
+    full = run_cli(["production", "compare", "608054000500"], sample_limit=None)
+    assert full.returncode == 0, full.stderr
+    data = json.loads(full.stdout)["data"]
+    series = data["series"][0]
+    assert len(series["rows"]) == series["row_count"] > 10
+    assert not series["truncated"]
+    start = series["rows"][-3]["production_date"]
+    end = series["rows"][-1]["production_date"]
+    window = run_cli(["production", "compare", "608054000500", "--date-from", start, "--date-to", end], sample_limit=None)
+    assert window.returncode == 0, window.stderr
+    selected = json.loads(window.stdout)["data"]
+    assert selected["series"][0]["row_count"] == 3
+    assert selected["full_range_totals"] == data["full_range_totals"]
+
+
+def test_authority_scope_partitions_available_authorities():
+    results = {}
+    for scope in ("all", "actionable", "empty"):
+        completed = run_cli(["decommissioning", "authorities", "--scope", scope, "--page-size", "1"])
+        assert completed.returncode == 0, completed.stderr
+        results[scope] = json.loads(completed.stdout)["data"]
+    assert results["all"]["total_count"] == results["actionable"]["total_count"] + results["empty"]["total_count"]
+    for row in results["actionable"]["rows"]:
+        assert row["has_cost_estimate"] or row["installed_asset_count"] + row["proposed_asset_count"] > 0
+    for row in results["empty"]["rows"]:
+        assert not row["has_cost_estimate"]
+        assert row["installed_asset_count"] + row["proposed_asset_count"] == 0
+
+
+def test_platform_ambiguity_and_compliance_are_exposed_in_cli():
+    completed = run_cli(["platforms", "detail", "23678", "1"], sample_limit=None)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    data = result["data"]
+    assert all(str(row["APPLICATION_NUMBER"]) != "57" for row in data["approvals"])
+    assert data["approval_matching"]["excluded_ambiguous_count"] > 0
+    assert data["incident_count"] == len(data["incident_history"]) > 0
+    assert data["authority_history"]
+    assert any("multiple structures" in warning for warning in result["warnings"])
 
 
 def test_sample_limit_bounds_production_rows_and_dossier_lists():
