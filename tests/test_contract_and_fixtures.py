@@ -391,7 +391,7 @@ def test_regulatory_fixture_covers_apps_documents_and_timeline(
             "API_WELL_NUMBER": api,
             "SN_APD": "APD1",
             "PERMIT_TYPE": "NEW",
-            "APD_STATUS_DT": "2020-02-01",
+            "APD_STATUS_DT": "2/1/2020 10:15:30 AM",
             "APD_SUB_STATUS_DT": "2020-01-01",
             "REQ_SPUD_DATE": "2020-03-01",
             "BUS_ASC_NAME": "Operator",
@@ -522,6 +522,8 @@ def test_regulatory_fixture_covers_apps_documents_and_timeline(
     documents = well_documents(tmp_path, api, 10)
     timeline = well_timeline(tmp_path, api, None, 100)
     assert applications["records"] == 2
+    apd_event = next(row for row in timeline["sample"] if row["source_family"] == "APD")
+    assert apd_event["event_date"] == pd.Timestamp("2020-02-01 10:15:30")
     assert {row["source_family"] for row in applications["sample"]} == {"APD", "APM"}
     assert documents["records"] == 2
     assert all("local_path" not in row for row in documents["sample"])
@@ -537,6 +539,47 @@ def test_regulatory_fixture_covers_apps_documents_and_timeline(
         for event in timeline["sample"]
     ]
     assert all(detail["sections"] for detail in details)
+
+
+def test_timeline_reports_date_exclusions_by_source(tmp_path, write_parquet):
+    api = "177044078601"
+    write_parquet(tmp_path, DATASETS["eor_main"], [
+        {"API_WELL_NUMBER": api, "SN_EOR": i, "BOREHOLE_STAT_DT": date}
+        for i, date in enumerate([None, "invalid", "1899-12-31", "2099-03-01", "2000-01-01"])
+    ])
+    write_parquet(tmp_path, DATASETS["apm_events"], [
+        {"api_well_number": api, "event_id": event_type, "event_type": event_type, "event_date": "2099-03-01"}
+        for event_type in ("planned_work", "requested")
+    ])
+    write_parquet(tmp_path, DATASETS["boreholes"], [{
+        "API_WELL_NUMBER": api, "WELL_SPUD_DATE": "1900-01-01", "TOTAL_DEPTH_DATE": None,
+        "BOREHOLE_STAT_DT": None,
+    }])
+    result = well_timeline(tmp_path, api, None, 1)
+    assert result["records"] == 3
+    assert result["source_counts"] == {"APM": 1, "Borehole": 1, "EOR": 1}
+    assert result["sample"][0]["event_id"] == "planned_work"
+    assert [w for w in result["warnings"] if ": excluded " in w] == [
+        "APM: excluded 1 future observed event(s).",
+        "Borehole: excluded 2 undated or malformed event(s).",
+        "EOR: excluded 2 undated or malformed, 1 before 1900, 1 future observed event(s).",
+    ]
+
+
+@pytest.mark.parametrize(("label", "borehole_status_count"), [
+    ("PERMANENTLY ABANDONED", 0), ("TEMPORARILY ABANDONED", 1),
+])
+def test_borehole_and_eor_same_day_require_matching_status(tmp_path, write_parquet, label, borehole_status_count):
+    api = "177044078601"
+    write_parquet(tmp_path, DATASETS["eor_main"], [{
+        "API_WELL_NUMBER": api, "SN_EOR": 1, "BOREHOLE_STAT_CD": "PA", "BOREHOLE_STAT_DT": "2020-04-01",
+    }])
+    write_parquet(tmp_path, DATASETS["boreholes"], [{
+        "API_WELL_NUMBER": api, "BOREHOLE_STAT_CD": label, "BOREHOLE_STAT_DT": "2020-04-01",
+    }])
+    result = well_timeline(tmp_path, api, None, 10)
+    assert result["source_counts"].get("Borehole", 0) == borehole_status_count
+    assert result["source_counts"]["EOR"] == 1
 
 
 def test_missing_optional_data_is_not_reported_as_zero(tmp_path):

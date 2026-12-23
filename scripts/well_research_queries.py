@@ -13,8 +13,8 @@ from typing import Any
 
 import pandas as pd
 
-from well_research_core import duckdb_df, parquet_path, parquet_sql, top_rows
-from well_research_current import field_options
+from well_research_core import dataset_columns, duckdb_df, parquet_path, parquet_sql, top_rows
+from well_research_current import field_options, well_corrections
 from well_research_trajectory import dls_analysis
 
 
@@ -204,6 +204,7 @@ def well_filter_options(
 
 def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
     _require(data_dir, "boreholes", "war_main")
+    columns = dataset_columns(data_dir, "boreholes")
     rows = _records(
         duckdb_df(
             f"""
@@ -233,6 +234,8 @@ def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
                 WATER_DEPTH AS water_depth_ft,
                 BH_TOTAL_MD AS total_md_ft,
                 WELL_BORE_TVD AS tvd_ft,
+                {"RKB_ELEVATION" if "RKB_ELEVATION" in columns else "NULL"} AS rkb_elevation_ft,
+                {"WELL_TD_SS" if "WELL_TD_SS" in columns else "NULL"} AS subsea_td_ft,
                 SURF_LATITUDE AS surface_latitude,
                 SURF_LONGITUDE AS surface_longitude,
                 BOTM_LATITUDE AS bottom_latitude,
@@ -274,6 +277,12 @@ def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
         )
     )
     row["same_surface_location_wells"] = same_surface
+    row.update(well_corrections(data_dir, api_well_number, {
+        "RKB_ELEVATION": row["rkb_elevation_ft"], "WELL_TD_SS": row["subsea_td_ft"],
+        "WELL_BORE_TVD": row["tvd_ft"], "BH_TOTAL_MD": row["total_md_ft"],
+        "WATER_DEPTH": row["water_depth_ft"], "WELL_SPUD_DATE": row["spud_date"],
+        "TOTAL_DEPTH_DATE": row["total_depth_date"],
+    }))
     return row
 
 

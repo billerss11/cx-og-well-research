@@ -34,6 +34,17 @@ _DIMENSION_FIELDS = {
     "interval": "production_interval_code",
 }
 
+_VOLUME_RATES = {"oil_bbl": "oil_bpd", "gas_mcf": "gas_mcfpd", "water_bbl": "water_bpd"}
+
+MONTHLY_VOLUME_SUMS = """
+    CASE WHEN COUNT(TRY_CAST("Monthly Oil Volume" AS DOUBLE)) = COUNT(*)
+        THEN SUM(TRY_CAST("Monthly Oil Volume" AS DOUBLE)) END AS oil_bbl,
+    CASE WHEN COUNT(TRY_CAST("Monthly Gas Volume" AS DOUBLE)) = COUNT(*)
+        THEN SUM(TRY_CAST("Monthly Gas Volume" AS DOUBLE)) END AS gas_mcf,
+    CASE WHEN COUNT(TRY_CAST("Monthly Water Volume" AS DOUBLE)) = COUNT(*)
+        THEN SUM(TRY_CAST("Monthly Water Volume" AS DOUBLE)) END AS water_bbl
+"""
+
 
 def _api_value(value: Any) -> str:
     raw = str(value).strip()
@@ -133,9 +144,7 @@ def _stream_rows(data_dir: Path, api_well_numbers: list[str]) -> list[dict[str, 
                 NULLIF(TRIM("Production Interval Code"), '')
                     AS production_interval_code,
                 NULLIF(TRIM("Product Code"), '') AS product_code,
-                SUM(COALESCE("Monthly Oil Volume", 0)) AS oil_bbl,
-                SUM(COALESCE("Monthly Gas Volume", 0)) AS gas_mcf,
-                SUM(COALESCE("Monthly Water Volume", 0)) AS water_bbl,
+                {MONTHLY_VOLUME_SUMS},
                 MIN("Days On Prod") AS minimum_days_on_production,
                 MAX("Days On Prod") AS maximum_days_on_production,
                 COUNT(*) FILTER (WHERE "Days On Prod" IS NULL)
@@ -143,6 +152,7 @@ def _stream_rows(data_dir: Path, api_well_numbers: list[str]) -> list[dict[str, 
                 DAY(LAST_DAY("Production Date")) AS calendar_days
             FROM {parquet_sql(data_dir, "production")}
             WHERE {production_api} IN ({placeholders})
+                AND "Production Date" IS NOT NULL
             GROUP BY
                 {production_api},
                 "Production Date",
@@ -221,19 +231,36 @@ def _stream_rows(data_dir: Path, api_well_numbers: list[str]) -> list[dict[str, 
     return _records(frame)
 
 
+def _volume_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Total complete observations per product, preserving an entirely unknown series."""
+    totals = dict.fromkeys(_VOLUME_RATES, None if rows else 0)
+    for row in rows:
+        for field in _VOLUME_RATES:
+            if row[field] is not None:
+                totals[field] = (totals[field] or 0) + row[field]
+    return totals
+
+
 def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "oil_bbl": sum(row.get("oil_bbl") or 0 for row in rows),
-        "gas_mcf": sum(row.get("gas_mcf") or 0 for row in rows),
-        "water_bbl": sum(row.get("water_bbl") or 0 for row in rows),
-        "months": len(rows),
-    }
+    return {**_volume_totals(rows), "months": len(rows)}
 
 
-def _has_volume(row: dict[str, Any]) -> bool:
-    return bool(
-        row.get("oil_bbl") or row.get("gas_mcf") or row.get("water_bbl")
-    )
+def _volume_warnings(api: str, selected: list[dict], history: list[dict]) -> list[str]:
+    warnings = []
+    for field in _VOLUME_RATES:
+        missing = sum(row[field] is None for row in history)
+        if missing:
+            in_period = sum(row[field] is None for row in selected)
+            warnings.append(
+                f"{api} {field} totals exclude incomplete months "
+                f"({in_period} of {len(selected)} in the selected period, "
+                f"{missing} of {len(history)} in the full history)."
+            )
+    return warnings
+
+
+def _reported_inactive(row: dict[str, Any]) -> bool:
+    return all(row[field] == 0 for field in _VOLUME_RATES)
 
 
 def _visible_rows(
@@ -251,7 +278,7 @@ def _visible_rows(
     if not trim_inactive or not selected:
         return selected
     first = next(
-        (index for index, row in enumerate(selected) if _has_volume(row)),
+        (index for index, row in enumerate(selected) if not _reported_inactive(row)),
         -1,
     )
     if first < 0:
@@ -259,47 +286,36 @@ def _visible_rows(
     last = next(
         index
         for index in range(len(selected) - 1, -1, -1)
-        if _has_volume(selected[index])
+        if not _reported_inactive(selected[index])
     )
     return selected[first : last + 1]
 
 
-def _calendar_monthly(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    monthly: dict[str, dict[str, Any]] = {}
-    for source in rows:
-        production_date = source["production_date"]
-        target = monthly.setdefault(
-            production_date,
-            {
-                "production_date": production_date,
-                "oil_bbl": 0,
-                "gas_mcf": 0,
-                "water_bbl": 0,
-                "days_on_production": None,
-                "calendar_days": source["calendar_days"],
-            },
-        )
-        for field in ("oil_bbl", "gas_mcf", "water_bbl"):
-            target[field] += source.get(field) or 0
-        days = source.get("days_on_production")
-        if days is not None:
-            target["days_on_production"] = max(
-                target["days_on_production"] or 0,
-                days,
-            )
+def _add_stream(monthly: dict, row: dict, days: int | None) -> None:
+    production_date = row["production_date"]
+    month = monthly.setdefault(production_date, {
+        "production_date": production_date,
+        "calendar_days": row["calendar_days"],
+        "days_on_production": None,
+        **dict.fromkeys(_VOLUME_RATES, 0),
+    })
+    for field in _VOLUME_RATES:
+        if row[field] is None:
+            month[field] = None
+        elif month[field] is not None:
+            month[field] += row[field]
+    previous_days = month["days_on_production"]
+    if days is not None and (previous_days is None or days > previous_days):
+        month["days_on_production"] = days
+
+
+def _calendar_rows(monthly: dict) -> list[dict[str, Any]]:
     result = []
     for production_date in sorted(monthly):
         row = monthly[production_date]
-        calendar_days = row["calendar_days"]
-        row.update(
-            {
-                "oil_bpd": row["oil_bbl"] / calendar_days,
-                "gas_mcfpd": row["gas_mcf"] / calendar_days,
-                "water_bpd": row["water_bbl"] / calendar_days,
-                "rate_basis": "calendar_days",
-                "rate_status": "valid",
-            }
-        )
+        for field, rate in _VOLUME_RATES.items():
+            row[rate] = None if row[field] is None else row[field] / row["calendar_days"]
+        row.update(rate_basis="calendar_days", rate_status="valid")
         result.append(row)
     return result
 
@@ -309,7 +325,7 @@ def _build_productions(
     api_well_numbers: list[str],
 ) -> dict[str, dict[str, Any]]:
     stream_rows = _stream_rows(data_dir, api_well_numbers)
-    whole_by_api_date: dict[tuple[str, str], dict[str, Any]] = {}
+    months_by_api = {api: {} for api in api_well_numbers}
     streams_by_key: dict[
         tuple[str, str | None, str | None, str | None],
         dict[str, Any],
@@ -327,25 +343,7 @@ def _build_productions(
             },
         )
         maximum_days = row.pop("_maximum_days_on_production")
-        production_date = row["production_date"]
-        whole_row = whole_by_api_date.setdefault(
-            (api_well_number, production_date),
-            {
-                "production_date": production_date,
-                "oil_bbl": 0,
-                "gas_mcf": 0,
-                "water_bbl": 0,
-                "days_on_production": None,
-                "calendar_days": row["calendar_days"],
-            },
-        )
-        for field in ("oil_bbl", "gas_mcf", "water_bbl"):
-            whole_row[field] += row.get(field) or 0
-        if maximum_days is not None:
-            whole_row["days_on_production"] = max(
-                whole_row["days_on_production"] or 0,
-                maximum_days,
-            )
+        _add_stream(months_by_api[api_well_number], row, maximum_days)
 
         key = (
             api_well_number,
@@ -366,25 +364,7 @@ def _build_productions(
 
     productions: dict[str, dict[str, Any]] = {}
     for api_well_number in api_well_numbers:
-        dates = sorted(
-            production_date
-            for row_api, production_date in whole_by_api_date
-            if row_api == api_well_number
-        )
-        whole_rows = []
-        for production_date in dates:
-            row = whole_by_api_date[(api_well_number, production_date)]
-            calendar_days = row["calendar_days"]
-            row.update(
-                {
-                    "oil_bpd": row["oil_bbl"] / calendar_days,
-                    "gas_mcfpd": row["gas_mcf"] / calendar_days,
-                    "water_bpd": row["water_bbl"] / calendar_days,
-                    "rate_basis": "calendar_days",
-                    "rate_status": "valid",
-                }
-            )
-            whole_rows.append(row)
+        whole_rows = _calendar_rows(months_by_api[api_well_number])
         streams = [
             stream
             for key, stream in streams_by_key.items()
@@ -495,7 +475,7 @@ def well_production(
         for stream in streams for row in stream["rows"]
     )
     result["invalid_stream_rate_row_count"] = invalid_rates
-    result["warnings"] = []
+    result["warnings"] = _volume_warnings(api_well_number, rows, full_rows)
     if invalid_rates:
         result["warnings"].append(
             f"{invalid_rates} stream-month rows have unavailable reported-day rates; their volumes are retained."
@@ -528,13 +508,9 @@ def production_comparison(
 
     productions = _build_productions(data_dir, api_well_numbers)
     series: list[dict[str, Any]] = []
-    full_range_totals = {
-        "well_count": len(api_well_numbers),
-        "series_count": 0,
-        "oil_bbl": 0,
-        "gas_mcf": 0,
-        "water_bbl": 0,
-    }
+    full_summaries = []
+    selected_summaries = []
+    warnings = []
 
     for api_well_number in api_well_numbers:
         production = productions[api_well_number]
@@ -543,29 +519,26 @@ def production_comparison(
         well_label = (
             f"{well_name} · {api_well_number}" if well_name else api_well_number
         )
-        for field in ("oil_bbl", "gas_mcf", "water_bbl"):
-            full_range_totals[field] += production["summary"][field]
+        if production["rows"]:
+            full_summaries.append(production["summary"])
+        selected = _visible_rows(production["rows"], start, end, trim_inactive)
+        warnings.extend(_volume_warnings(api_well_number, selected, production["rows"]))
+        if selected:
+            selected_summaries.append(_summary(selected))
 
         groups: list[tuple[str | None, list[dict[str, Any]]]]
         if normalized_group == "well":
             groups = [(None, production["rows"])]
         else:
             dimension_field = _DIMENSION_FIELDS[normalized_group]
-            grouped_streams: dict[str | None, list[dict[str, Any]]] = {}
+            months_by_dimension = {}
             for stream in production["streams"]:
-                grouped_streams.setdefault(stream[dimension_field], []).append(stream)
+                monthly = months_by_dimension.setdefault(stream[dimension_field], {})
+                for row in stream["rows"]:
+                    _add_stream(monthly, row, row["days_on_production"])
             groups = [
-                (
-                    dimension_value,
-                    _calendar_monthly(
-                        [
-                            row
-                            for stream in grouped
-                            for row in stream["rows"]
-                        ]
-                    ),
-                )
-                for dimension_value, grouped in grouped_streams.items()
+                (value, _calendar_rows(monthly))
+                for value, monthly in months_by_dimension.items()
             ]
 
         for dimension_value, full_rows in groups:
@@ -606,14 +579,7 @@ def production_comparison(
                 item["sample_limit"] = sample_limit
             series.append(item)
 
-    full_range_totals["series_count"] = len(series)
-    totals = {
-        "well_count": len(api_well_numbers),
-        "series_count": len(series),
-        "oil_bbl": sum(item["summary"]["oil_bbl"] for item in series),
-        "gas_mcf": sum(item["summary"]["gas_mcf"] for item in series),
-        "water_bbl": sum(item["summary"]["water_bbl"] for item in series),
-    }
+    counts = {"well_count": len(api_well_numbers), "series_count": len(series)}
     result = {
         "group_by": normalized_group,
         "api_well_numbers": api_well_numbers,
@@ -622,8 +588,9 @@ def production_comparison(
         "trim_inactive": bool(trim_inactive),
         "rate_basis": RATE_BASIS["whole_well_and_comparison"],
         "units": PRODUCTION_UNITS,
-        "full_range_totals": full_range_totals,
-        "totals": totals,
+        "full_range_totals": {**counts, **_volume_totals(full_summaries)},
+        "totals": {**counts, **_volume_totals(selected_summaries)},
+        "warnings": warnings,
         "series": series,
     }
     if sample_limit is not None:

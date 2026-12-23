@@ -12,6 +12,7 @@ import pandas as pd
 
 from well_research_config import *
 from well_research_core import *
+from well_research_production_queries import MONTHLY_VOLUME_SUMS
 
 
 def build_production_summary(data_dir: Path, api: str, group_by: dict[str, str] | None = None) -> dict[str, Any]:
@@ -44,18 +45,17 @@ def build_production_summary(data_dir: Path, api: str, group_by: dict[str, str] 
         return summary
     if "Production Date" in prod.columns:
         prod = prod.sort_values("Production Date")
-    totals = {}
+    reported_days = pd.to_numeric(prod["Days On Prod"], errors="coerce")
+    totals = {"Days On Prod": to_jsonable(reported_days.sum(min_count=1))}
     peak_months = {}
-    for col in ["Monthly Oil Volume", "Monthly Gas Volume", "Monthly Water Volume", "Days On Prod"]:
-        if col in prod.columns:
-            values = pd.to_numeric(prod[col], errors="coerce").fillna(0)
-            totals[col] = float(values.sum())
-            if col.startswith("Monthly") and not values.empty:
-                idx = values.idxmax()
-                peak_months[col] = {
-                    "date": prod.loc[idx, "Production Date"] if "Production Date" in prod.columns else None,
-                    "value": float(values.loc[idx]),
-                }
+    for col in ("Monthly Oil Volume", "Monthly Gas Volume", "Monthly Water Volume"):
+        grouped = pd.to_numeric(prod[col], errors="coerce").groupby(prod["Production Date"])
+        complete = grouped.sum()[grouped.count() == grouped.size()]
+        totals[col] = float(complete.sum()) if not complete.empty else None
+        peak_months[col] = {
+            "date": complete.idxmax() if not complete.empty else None,
+            "value": float(complete.max()) if not complete.empty else None,
+        }
     summary = {
         "records": int(len(prod)),
         "date_range": date_range(prod, "Production Date"),
@@ -64,6 +64,7 @@ def build_production_summary(data_dir: Path, api: str, group_by: dict[str, str] 
         else None,
         "units": PRODUCTION_UNITS,
         "totals": totals,
+        "days_on_prod_basis": "Sum of reported days across source rows. Concurrent streams can count the same day more than once.",
         "peak_months": peak_months,
         "status_codes": sorted([str(v) for v in prod["Well Status Code"].dropna().unique()])
         if "Well Status Code" in prod.columns
@@ -196,27 +197,34 @@ def build_completion_reconciliation(data_dir: Path, api: str, limit: int) -> dic
 
     if parquet_path(data_dir, "production").exists():
         prod_sql = f"""
-            SELECT
+            WITH monthly AS (
+              SELECT
                 coalesce(nullif(trim(CAST("Completion Name" AS VARCHAR)), ''), 'Unspecified') AS completion_name,
                 coalesce(nullif(trim(CAST("Product Code" AS VARCHAR)), ''), 'Unspecified') AS product_code,
                 coalesce(
                     nullif(trim(CAST("Production Interval Code" AS VARCHAR)), ''),
                     'Unspecified'
                 ) AS production_interval_code,
-                count(*) AS source_row_count,
-                min(CAST("Production Date" AS DATE)) AS first_production_date,
-                max(CAST("Production Date" AS DATE)) AS last_production_date,
-                sum(coalesce(TRY_CAST("Monthly Oil Volume" AS DOUBLE), 0)) AS oil_volume,
-                sum(coalesce(TRY_CAST("Monthly Gas Volume" AS DOUBLE), 0)) AS gas_volume,
-                sum(coalesce(TRY_CAST("Monthly Water Volume" AS DOUBLE), 0)) AS water_volume
-            FROM {parquet_sql(data_dir, "production")}
-            WHERE {api_match_sql("Api Well Number")}
+                CAST("Production Date" AS DATE) AS production_date,
+                count(*) AS source_row_count, {MONTHLY_VOLUME_SUMS}
+              FROM {parquet_sql(data_dir, "production")}
+              WHERE {api_match_sql("Api Well Number")}
+              GROUP BY 1, 2, 3, 4
+            )
+            SELECT completion_name, product_code, production_interval_code,
+                sum(source_row_count)::BIGINT AS source_row_count,
+                min(production_date) AS first_production_date,
+                max(production_date) AS last_production_date,
+                sum(oil_bbl) FILTER (WHERE production_date IS NOT NULL) AS oil_volume,
+                sum(gas_mcf) FILTER (WHERE production_date IS NOT NULL) AS gas_volume,
+                sum(water_bbl) FILTER (WHERE production_date IS NOT NULL) AS water_volume
+            FROM monthly
             GROUP BY 1, 2, 3
             ORDER BY 1, 2, 3
         """
         prod = duckdb_df(prod_sql, [target, target, target])
         if not prod.empty:
-            combinations = top_rows(prod, None, limit)
+            combinations = to_jsonable(top_rows(prod, None, limit))
             interval_codes = sorted(str(v) for v in prod["production_interval_code"].dropna().unique())
             result["production"] = {
                 "records": int(len(prod)),

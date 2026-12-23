@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+import duckdb
 import pandas as pd
 from rapidfuzz import fuzz
 
@@ -19,6 +20,8 @@ from well_research_casing import (
 )
 from well_research_config import DATASET_CATALOG, DATASETS
 from well_research_core import (
+    columns_sql,
+    dataset_columns,
     date_range,
     duckdb_df,
     norm_api,
@@ -201,11 +204,13 @@ def _asset_key(value: Any) -> str:
     return str(value).strip()
 
 
-def _count(data_dir: Path, key: str) -> int | None:
+def _count(data_dir: Path, key: str, columns: tuple[str, ...] = ()) -> int | None:
     path = parquet_path(data_dir, key)
     if not path.is_file():
         return None
-    frame = duckdb_df(f"SELECT COUNT(*) AS count FROM {parquet_sql(data_dir, key)}")
+    frame = duckdb_df(
+        f"SELECT COUNT(*) AS count FROM (SELECT {columns_sql(list(columns))} FROM {parquet_sql(data_dir, key)})"
+    )
     return int(frame.iloc[0]["count"])
 
 
@@ -213,13 +218,20 @@ def coverage(data_dir: Path, keys: Iterable[str]) -> list[dict[str, Any]]:
     rows = []
     for key in dict.fromkeys(keys):
         spec = DATASET_CATALOG[key]
-        count = _count(data_dir, key)
+        try:
+            # A readable file can still lack the columns needed for enrichment.
+            count = _count(data_dir, key, spec["required_columns"] if not spec["required"] else ())
+            status = "available" if count is not None else "missing"
+        except (duckdb.Error, OSError):
+            if spec["required"]:
+                raise
+            count, status = None, "unavailable"
         rows.append(
             {
                 "source": spec["filename"],
                 "family": spec["family"],
                 "record_count": count,
-                "status": "available" if count is not None else "missing",
+                "status": status,
                 "required": bool(spec["required"]),
             }
         )
@@ -1267,6 +1279,14 @@ def approval_options(data_dir: Path) -> dict[str, list[str]]:
     return result
 
 
+def _mixed_timestamp_sql(column: str) -> str:
+    return (
+        f"COALESCE(TRY_CAST({column} AS TIMESTAMP), "
+        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y %I:%M:%S %p'), "
+        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y'))"
+    )
+
+
 def well_applications(
     data_dir: Path,
     api_well_number: str,
@@ -1298,7 +1318,11 @@ def well_applications(
         unions.append(
             f"""
             WITH source AS (
-                SELECT *, ROW_NUMBER() OVER () AS _source_order
+                SELECT * REPLACE (
+                    {_mixed_timestamp_sql("APD_STATUS_DT")} AS APD_STATUS_DT,
+                    {_mixed_timestamp_sql("APD_SUB_STATUS_DT")} AS APD_SUB_STATUS_DT,
+                    {_mixed_timestamp_sql("REQ_SPUD_DATE")} AS REQ_SPUD_DATE
+                ), ROW_NUMBER() OVER () AS _source_order
                 FROM {parquet_sql(data_dir, "apd_main")}
                 WHERE CAST(API_WELL_NUMBER AS VARCHAR) = ?
             ),
@@ -1310,8 +1334,8 @@ def well_applications(
                     ROW_NUMBER() OVER (
                         PARTITION BY CAST(SN_APD AS VARCHAR)
                         ORDER BY
-                            TRY_CAST(APD_STATUS_DT AS TIMESTAMP) DESC NULLS LAST,
-                            TRY_CAST(APD_SUB_STATUS_DT AS TIMESTAMP) DESC NULLS LAST,
+                            APD_STATUS_DT DESC NULLS LAST,
+                            APD_SUB_STATUS_DT DESC NULLS LAST,
                             _source_order
                     ) AS _duplicate_rank
                 FROM source
@@ -1326,9 +1350,9 @@ def well_applications(
                 'APD' AS source_family,
                 CAST(permit.PERMIT_TYPE AS VARCHAR) AS application_type,
                 NULL::VARCHAR AS status_code,
-                TRY_CAST(permit.APD_STATUS_DT AS TIMESTAMP) AS status_date,
-                TRY_CAST(permit.APD_SUB_STATUS_DT AS TIMESTAMP) AS submitted_date,
-                TRY_CAST(permit.REQ_SPUD_DATE AS TIMESTAMP) AS requested_work_date,
+                permit.APD_STATUS_DT AS status_date,
+                permit.APD_SUB_STATUS_DT AS submitted_date,
+                permit.REQ_SPUD_DATE AS requested_work_date,
                 CAST(permit.BUS_ASC_NAME AS VARCHAR) AS operator_name,
                 CAST(permit.RIG_NAME AS VARCHAR) AS rig_name,
                 CAST(permit.RIG_ID_NUM AS VARCHAR) AS rig_id,
@@ -1445,9 +1469,13 @@ def well_documents(
                 CAST(FILE_EXT AS VARCHAR) AS file_extension,
                 CAST(DOC_TYPE AS VARCHAR) AS business_category,
                 COALESCE(
-                    CAST(CREATED_DATE AS TIMESTAMP),
-                    TRY_CAST(RUN_DATE AS TIMESTAMP)
+                    {_mixed_timestamp_sql("CREATED_DATE")},
+                    {_mixed_timestamp_sql("RUN_DATE")}
                 ) AS document_date,
+                CASE
+                    WHEN {_mixed_timestamp_sql("CREATED_DATE")} IS NOT NULL THEN 'CREATED_DATE'
+                    WHEN document_date IS NOT NULL THEN 'RUN_DATE'
+                END AS document_date_basis,
                 NULL::VARCHAR AS operator_name,
                 'FRS' AS source_family,
                 'inventory_only' AS availability,
@@ -1474,6 +1502,7 @@ def well_documents(
                 CAST(file_extension AS VARCHAR) AS file_extension,
                 CAST(business_category AS VARCHAR) AS business_category,
                 CAST(document_date AS TIMESTAMP) AS document_date,
+                CASE WHEN document_date IS NOT NULL THEN 'document_date' END AS document_date_basis,
                 CAST(operator_name AS VARCHAR) AS operator_name,
                 CAST(source_family AS VARCHAR) AS source_family,
                 CAST(availability AS VARCHAR) AS availability,
@@ -2086,6 +2115,8 @@ def well_timeline(
     events: list[dict[str, Any]] = []
     warnings: list[str] = []
     missing_sources: list[str] = []
+    exclusions: dict[str, dict[str, int]] = defaultdict(dict)
+    today = pd.Timestamp.now().date()
 
     def add_event(
         *,
@@ -2103,9 +2134,16 @@ def well_timeline(
         is_planned: bool = False,
     ) -> None:
         parsed = pd.to_datetime(event_date, errors="coerce")
-        if pd.isna(parsed) or parsed.date().year < 1900:
-            return
-        if not is_planned and parsed.date() > pd.Timestamp.now().date():
+        reason = None
+        if pd.isna(parsed):
+            reason = "undated or malformed"
+        elif parsed.year < 1900:
+            reason = "before 1900"
+        elif not is_planned and parsed.date() > today:
+            reason = "future observed"
+        if reason:
+            counts = exclusions[source_family]
+            counts[reason] = counts.get(reason, 0) + 1
             return
         events.append(
             {
@@ -2152,6 +2190,7 @@ def well_timeline(
     else:
         missing_sources.append("WAR")
 
+    eor_statuses = set()
     if parquet_path(data_dir, "eor_main").is_file():
         eor = query_api_dataset(
             data_dir,
@@ -2160,11 +2199,22 @@ def well_timeline(
             api_well_number,
             order_by="BOREHOLE_STAT_DT",
         )
+        status_labels = {
+            "APD": "APPLICATION FOR PERMIT TO DRILL", "AST": "APPROVED SIDETRACK",
+            "CNL": "CANCELLED", "COM": "BOREHOLE COMPLETED", "CT": "CORE TEST WELL",
+            "DRL": "DRILLING ACTIVE", "DSI": "DRILLING SUSPENDED", "PA": "PERMANENTLY ABANDONED",
+            "ST": "BOREHOLE SIDETRACKED", "TA": "TEMPORARILY ABANDONED", "VCW": "VOLUME CHAMBER WELL",
+        }
         for row in _records(eor):
             record_id = row.get("SN_EOR")
+            status_date = pd.to_datetime(row.get("BOREHOLE_STAT_DT"), errors="coerce")
+            code = row.get("BOREHOLE_STAT_CD")
+            if pd.notna(status_date) and code is not None:
+                code = str(code).strip().upper()
+                eor_statuses.add((status_date.date(), status_labels.get(code, code)))
             add_event(
                 event_id=f"EOR:{record_id}",
-                event_date=row.get("BOREHOLE_STAT_DT"),
+                event_date=status_date,
                 source_family="EOR",
                 event_type="eor_status",
                 source_record_id=record_id,
@@ -2186,11 +2236,6 @@ def well_timeline(
             "API_WELL_NUMBER",
             api_well_number,
         )
-        eor_dates = {
-            str(pd.to_datetime(row.get("BOREHOLE_STAT_DT"), errors="coerce").date())
-            for row in _records(eor)
-            if not pd.isna(pd.to_datetime(row.get("BOREHOLE_STAT_DT"), errors="coerce"))
-        } if "eor" in locals() else set()
         for row in _records(borehole.head(1)):
             add_event(
                 event_id=f"BOREHOLE:{api_well_number}:spud",
@@ -2217,10 +2262,9 @@ def well_timeline(
                 event_category="milestone",
             )
             status_date = pd.to_datetime(row.get("BOREHOLE_STAT_DT"), errors="coerce")
-            if (
-                not pd.isna(status_date)
-                and str(status_date.date()) not in eor_dates
-            ):
+            status = row.get("BOREHOLE_STAT_CD")
+            status = str(status).strip().upper() if status is not None else None
+            if pd.isna(status_date) or (status_date.date(), status) not in eor_statuses:
                 add_event(
                     event_id=f"BOREHOLE:{api_well_number}:status",
                     event_date=status_date,
@@ -2279,7 +2323,7 @@ def well_timeline(
                 event_category=str(row.get("event_category") or "application"),
                 document_count=row.get("document_count"),
                 link_method=str(row.get("link_method") or "source_parent"),
-                is_planned="requested" in event_type.casefold(),
+                is_planned=event_type == "planned_work",
             )
     else:
         missing_sources.append("APM")
@@ -2491,6 +2535,13 @@ def well_timeline(
         f"Missing optional timeline source: {source}"
         for source in dict.fromkeys(missing_sources)
     )
+    for source, excluded in sorted(exclusions.items()):
+        reasons = ", ".join(
+            f"{excluded[reason]:,} {reason}"
+            for reason in ("undated or malformed", "before 1900", "future observed")
+            if reason in excluded
+        )
+        warnings.append(f"{source}: excluded {reasons} event(s).")
     return {
         "records": len(events),
         "sample": events[:sample_limit] if sample_limit else [],
@@ -2599,6 +2650,27 @@ def _sort_asset_history(
     )
 
 
+def _platform_register_sql(data_dir: Path) -> str:
+    columns = dataset_columns(data_dir, "structures")
+
+    def calendar_date(field: str) -> str:
+        if field not in columns:
+            return "NULL::VARCHAR"
+        return f"CAST({_mixed_timestamp_sql(field)}::DATE AS VARCHAR)"
+
+    return (
+        f"(SELECT *, {calendar_date('INSTALL_DATE')} AS register_install_date, "
+        f"{calendar_date('REMOVAL_DATE')} AS register_removal_date "
+        f"FROM {parquet_sql(data_dir, 'structures')})"
+    )
+
+
+def _platform_lifecycle(source: dict[str, Any], register: dict[str, Any]) -> dict[str, Any]:
+    install = _asset_text(source.get("INSTALL_DATE")) or register.get("register_install_date")
+    removal = _asset_text(source.get("REMOVAL_DATE")) or register.get("register_removal_date")
+    return {"install_date": install, "removal_date": removal, "status": "removed" if removal else "active"}
+
+
 def _search_platforms_parquet(
     data_dir: Path,
     *,
@@ -2624,9 +2696,9 @@ def _search_platforms_parquet(
     if status:
         normalized = status.strip().casefold()
         if normalized == "active":
-            conditions.append("REMOVAL_DATE IS NULL")
+            conditions.append("register_removal_date IS NULL")
         elif normalized == "removed":
-            conditions.append("REMOVAL_DATE IS NOT NULL")
+            conditions.append("register_removal_date IS NOT NULL")
         else:
             raise ValueError("Platform status must be active or removed")
     for column, value in (
@@ -2652,14 +2724,14 @@ def _search_platforms_parquet(
             LEASE_NUMBER AS lease_number,
             AREA_CODE AS area_code,
             BLOCK_NUMBER AS block_number,
-            INSTALL_DATE AS install_date,
-            REMOVAL_DATE AS removal_date,
-            CASE WHEN REMOVAL_DATE IS NULL THEN 'active' ELSE 'removed' END AS status,
+            register_install_date AS install_date,
+            register_removal_date AS removal_date,
+            CASE WHEN register_removal_date IS NULL THEN 'active' ELSE 'removed' END AS status,
             WATER_DEPTH AS water_depth_ft,
             MAJ_STRUC_FLAG AS major_structure_flag,
             MANNED_24_HR_FL AS manned_24_hour_flag,
             COUNT(*) OVER() AS _total_count
-        FROM {parquet_sql(data_dir, "structures")}
+        FROM {_platform_register_sql(data_dir)}
         {where}
         ORDER BY status, operator, structure_name, complex_id, structure_number
         LIMIT ? OFFSET ?
@@ -2725,18 +2797,17 @@ def search_platforms(
                 LEASE_NUMBER,
                 AREA_CODE,
                 BLOCK_NUMBER,
+                register_install_date,
+                register_removal_date,
                 WATER_DEPTH,
                 MAJ_STRUC_FLAG,
                 MANNED_24_HR_FL
-            FROM {parquet_sql(data_dir, "structures")}
+            FROM {_platform_register_sql(data_dir)}
             """
         )
         for row in _records(frame):
-            key = (
-                _asset_key(row.get("COMPLEX_ID_NUM")),
-                _asset_key(row.get("STRUCTURE_NUMBER")),
-            )
-            enrichment.setdefault(key, row)
+            if (key := _platform_identity(row)) is not None:
+                enrichment.setdefault(key, row)
     else:
         warnings.append(
             "Missing optional platform enrichment: structures Parquet; coverage is partial."
@@ -2744,12 +2815,8 @@ def search_platforms(
 
     normalized_rows = []
     for source in source_rows:
-        key = (
-            _asset_key(source.get("COMPLEX_ID_NUM")),
-            _asset_key(source.get("STRUCTURE_NUMBER")),
-        )
-        extra = enrichment.get(key, {})
-        removal_date = source.get("REMOVAL_DATE")
+        key = _platform_identity(source)
+        extra = enrichment.get(key, {}) if key is not None else {}
         normalized_rows.append(
             {
                 "complex_id": source.get("COMPLEX_ID_NUM"),
@@ -2762,9 +2829,7 @@ def search_platforms(
                 "lease_number": extra.get("LEASE_NUMBER"),
                 "area_code": extra.get("AREA_CODE"),
                 "block_number": extra.get("BLOCK_NUMBER"),
-                "install_date": source.get("INSTALL_DATE"),
-                "removal_date": removal_date,
-                "status": "removed" if removal_date is not None else "active",
+                **_platform_lifecycle(source, extra),
                 "water_depth_ft": extra.get("WATER_DEPTH"),
                 "major_structure_flag": extra.get("MAJ_STRUC_FLAG"),
                 "manned_24_hour_flag": extra.get("MANNED_24_HR_FL"),
@@ -2814,7 +2879,7 @@ def platform_detail(
     structure = duckdb_df(
         f"""
         SELECT *
-        FROM {parquet_sql(data_dir, "structures")}
+        FROM {_platform_register_sql(data_dir)}
         WHERE TRY_CAST(COMPLEX_ID_NUM AS BIGINT) = ?
           AND TRY_CAST(STRUCTURE_NUMBER AS BIGINT) = ?
         LIMIT 1
@@ -2824,6 +2889,7 @@ def platform_detail(
     if structure.empty:
         return {
             "platform": None,
+            "lifecycle": None,
             "source_attributes": None,
             "approvals": [],
             "approval_history": [],
@@ -2841,10 +2907,12 @@ def platform_detail(
         data_dir, "Platforms", "Platforms"
     )
     source_attributes = None
+    lifecycle = _platform_lifecycle({}, row)
     if source_rows is not None:
         wanted = (_asset_key(complex_id), _asset_key(structure_number))
         for source in source_rows:
             if _platform_identity(source) == wanted:
+                lifecycle = _platform_lifecycle(source, row)
                 source_attributes = {
                     "complex_id": source.get("COMPLEX_ID_NUM"),
                     "structure_number": source.get("STRUCTURE_NUMBER"),
@@ -2853,6 +2921,7 @@ def platform_detail(
                     "removal_date": source.get("REMOVAL_DATE"),
                 }
                 break
+    del row["register_install_date"], row["register_removal_date"]
 
     all_structures = _records(
         duckdb_df(
@@ -3156,6 +3225,7 @@ def platform_detail(
     )
     return {
         "platform": row,
+        "lifecycle": lifecycle,
         "source_attributes": source_attributes,
         "approvals": returned_approvals,
         "approval_history": returned_approvals,
@@ -3363,6 +3433,51 @@ def search_pipelines(
     }
 
 
+def _installation_burial(
+    data_dir: Path, segment_number: str, warnings: list[str]
+) -> dict[str, Any]:
+    key = "pipeline_masters"
+    source = DATASETS[key]
+    result = {
+        "source": source,
+        "field": "BUR_DSGN_FL",
+        "scope": "Installation design flag. Burial depth and current cover are not provided.",
+        "status": "source_unavailable",
+        "raw_code": None,
+        "meaning": None,
+    }
+    if not parquet_path(data_dir, key).is_file():
+        warnings.append(f"Missing optional dataset: {source}; coverage is partial.")
+        return result
+    try:
+        matches = duckdb_df(
+            f"""SELECT BUR_DSGN_FL FROM {parquet_sql(data_dir, key)}
+                WHERE CAST(SEGMENT_NUM AS VARCHAR) = ?""",
+            [segment_number],
+        )
+    except (duckdb.Error, OSError) as error:
+        warnings.append(f"Cannot read installation burial from {source}: {error}")
+        return result
+    if matches.empty:
+        result["status"] = "no_matching_segment"
+        return result
+    if len(matches) > 1:
+        warnings.append(f"Multiple Pipeline Masters records match segment {segment_number}.")
+        result["status"] = "ambiguous_segment"
+        return result
+    raw_code = to_jsonable(matches.iloc[0]["BUR_DSGN_FL"])
+    code = str(raw_code or "").strip().upper()
+    meanings = {"Y": "Buried", "N": "Not buried", "S": "Self-burial", "W": "Waiver"}
+    result["raw_code"] = raw_code
+    if code in meanings:
+        result.update(status="reported", meaning=meanings[code])
+    elif code:
+        result.update(status="unknown_code", meaning="Unknown code")
+    else:
+        result.update(status="not_reported", meaning="Not reported")
+    return result
+
+
 def pipeline_detail(
     data_dir: Path,
     segment_number: str,
@@ -3375,6 +3490,7 @@ def pipeline_detail(
     source_rows, warnings = _gdb_property_rows(
         data_dir, "Pipelines", "Pipelines"
     )
+    burial = _installation_burial(data_dir, segment_number, warnings)
     source_attributes = None
     if source_rows is not None:
         wanted = _asset_key(segment_number)
@@ -3403,6 +3519,7 @@ def pipeline_detail(
     if permits.empty:
         return {
             "segment": None,
+            "installation_burial": burial,
             "source_attributes": source_attributes,
             "permit_history": {"rows": [], "total_count": 0},
             "submittals": [],
@@ -3548,6 +3665,7 @@ def pipeline_detail(
     returned_approvals = _asset_rows(approvals, sample_limit)
     return {
         "segment": latest,
+        "installation_burial": burial,
         "source_attributes": source_attributes,
         "permit_history": {
             "rows": permit_rows[offset : offset + history_page_size],
@@ -4029,6 +4147,50 @@ def _raw_counts(data_dir: Path, api_well_number: str) -> dict[str, int | None]:
     return counts
 
 
+def well_corrections(data_dir: Path, api: str, header: dict[str, Any]) -> dict[str, Any]:
+    """Only expose applied changes for this API and the published data release."""
+    try:
+        state = json.loads((data_dir / ".etl_state.json").read_bytes())
+        manifest = publication_metadata((data_dir / "pipeline_manifest.json").read_bytes())
+        published = manifest["completed_at"]
+        tasks = {name: state["tasks"].get(name, {}) for name in ("boreholes", "trajectory")}
+        if not any("corrections" in task for task in tasks.values()):
+            raise ValueError("this release lacks well correction history")
+        records = []
+        for name, task in tasks.items():
+            if "corrections" not in task:
+                continue
+            if task.get("published_at") != published:
+                raise ValueError("correction history and data releases differ")
+            for item in task["corrections"]:
+                if item["outcome"] != "applied" or item["key"]["API_WELL_NUMBER"] != api:
+                    continue
+                record = {key: item[key] for key in ("id", "dataset", "reason", "evidence")}
+                record.update(published_at=published, source=".etl_state.json")
+                if name == "trajectory":
+                    record["run"] = item["key"]["run"]
+                else:
+                    changes = {}
+                    for field, value in item["effective"].items():
+                        original = item["source"][field]
+                        if original == value:
+                            continue
+                        actual = header.get(field)
+                        if isinstance(actual, pd.Timestamp):
+                            actual = actual.date().isoformat()
+                        if actual != value:
+                            raise ValueError(f"{field} differs from the published correction")
+                        changes[field] = {"reported": original, "effective": value}
+                    record["changes"] = changes
+                records.append(record)
+        return {"corrections": records}
+    except FileNotFoundError:
+        reason = "the data folder lacks correction history or its publication manifest"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        reason = str(error)
+    return {"corrections": None, "warnings": [f"Correction evidence unavailable: {reason}."]}
+
+
 def build_dossier(
     data_dir: Path,
     api_well_number: str,
@@ -4183,6 +4345,7 @@ def build_dossier(
     return {
         "api_well_number": api_well_number,
         "identity": legacy["identity"],
+        **well_corrections(data_dir, api_well_number, legacy["identity"]),
         "availability": {
             name: section.get("records")
             for name, section in section_data.items()
@@ -4244,18 +4407,23 @@ def doctor(data_dir: Path, *, check_publication: bool = False) -> dict[str, Any]
     }
 
 
+def publication_metadata(raw: bytes) -> dict[str, Any]:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1 or payload.get("status") != "success":
+        raise ValueError("Manifest must be schema version 1 with success status")
+    if not isinstance(payload.get("outputs"), list) or not payload.get("completed_at"):
+        raise ValueError("Manifest needs an output list and completion timestamp")
+    return payload
+
+
 def publication_audit(data_dir: Path) -> dict[str, Any]:
     """Check an optional publication manifest without requiring an app installation."""
     manifest = data_dir / "pipeline_manifest.json"
     errors: list[str] = []
     checked = 0
     try:
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("schema_version") != 1 or payload.get("status") != "success":
-            raise ValueError("Manifest must be schema version 1 with success status")
-        outputs = payload.get("outputs")
-        if not isinstance(outputs, list) or not payload.get("completed_at"):
-            raise ValueError("Manifest needs an output list and completion timestamp")
+        payload = publication_metadata(manifest.read_bytes())
+        outputs = payload["outputs"]
         if payload.get("output_count") != len(outputs):
             errors.append("Manifest output_count does not match its output list")
         for output in outputs:

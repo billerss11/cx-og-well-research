@@ -253,6 +253,12 @@ DATASET_CATALOG = {
     "lease_auction_bids": _dataset("df_lease_auction_bids.parquet", "leases", ("SN_BID_FK", "MMS_COMPANY_NUM", "PERCENTINTEREST")),
     "eor_hydrocarbon_intervals": _dataset("df_eor_mv_hcbearing_intervals.parquet", "wellbore", ("SN_HC_BEARING_INTVL", "SN_EOR_FK", "INTERVAL_NAME", "TOP_MD", "BOTTOM_MD", "HYDROCARBON_TYPE_CD")),
     "pipeline_permit_segments": _dataset("df_pipeline_permit_segments.parquet", "pipelines"),
+    "pipeline_masters": {
+        **_dataset("df_pipeline_masters.parquet", "pipelines", ("SEGMENT_NUM", "BUR_DSGN_FL")),
+        "identifiers": ("SEGMENT_NUM",),
+        "aliases": {"segment": "SEGMENT_NUM"},
+        "units": {"MIN_WTR_DPTH": "ft", "MAX_WTR_DPTH": "ft"},
+    },
     "pipeline_submittals": _dataset("df_pipeline_submittals.parquet", "pipelines"),
     "decom_estimates": _dataset("df_mv_decom_cost_estimates.parquet", "decommissioning"),
     "decom_inst_pipe": _dataset("df_mv_decom_cost_inst_pipe.parquet", "decommissioning"),
@@ -569,6 +575,7 @@ LEASE_UNITS = {
 }
 
 TABLE_UNITS = {
+    "pipeline_masters": DATASET_CATALOG["pipeline_masters"]["units"],
     "eor_hydrocarbon_intervals": {"TOP_MD": "ft", "BOTTOM_MD": "ft"},
     "lease_auction_leases": {"BROBIDAMOUNT": "USD", "BROBIDPERUNIT": "USD per reported area unit", "ROYALTY_RATE": "as reported"},
     "lease_auction_bids": {"PERCENTINTEREST": "pct"},
@@ -594,6 +601,7 @@ TABLE_UNITS = {
 }
 
 METRIC_ALIASES = {
+    "pipeline_masters": DATASET_CATALOG["pipeline_masters"]["aliases"],
     "boreholes": {
         "total_depth": "BH_TOTAL_MD",
         "measured_depth": "BH_TOTAL_MD",

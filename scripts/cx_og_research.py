@@ -47,6 +47,7 @@ from well_research_current import (
 )
 from well_research_decom import build_decom_research
 from well_research_decom_queries import asset_detail, authority_detail, authority_search
+from well_research_engineering import REPORT_ORDER, REPORT_UNITS, engineering_report
 from well_research_evidence import build_field_audit
 from well_research_queries import (
     FILTER_OPTION_FIELDS,
@@ -208,6 +209,20 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard_parser.add_argument("section", nargs="?", default="all", choices=["all", "overview", "wells", "production", "pipelines", "platforms", "applications", "decommissioning"])
     flow_parser = commands.add_parser("flow", help="Reported production-flow context for lease numbers.")
     flow_parser.add_argument("lease_numbers", nargs="+")
+
+    engineering = commands.add_parser("engineering", help="Query published engineering reports.")
+    reports = engineering.add_subparsers(dest="action", required=True)
+    for topic in REPORT_ORDER:
+        report = reports.add_parser(topic)
+        report.add_argument("--api", type=_api)
+        report.add_argument("--field")
+        report.add_argument("--lease")
+        if topic == "chemistry":
+            report.add_argument("--analyte", help="Reported analyte, e.g. H2S or CO2.")
+        else:
+            report.add_argument("--interval", dest="interval_code")
+        report.add_argument("--page", type=_bounded_int(1, 1_000_000), default=1)
+        report.add_argument("--page-size", type=_bounded_int(1, 100), default=25)
 
     wells = commands.add_parser("wells")
     wells_commands = wells.add_subparsers(dest="action", required=True)
@@ -564,9 +579,9 @@ def _envelope(
 ) -> dict[str, Any]:
     coverage_rows = coverage(data_dir, datasets)
     automatic_warnings = [
-        f"Missing {'optional ' if not row['required'] else ''}dataset: {row['source']}; coverage is partial."
+        f"{row['status'].capitalize()} {'optional ' if not row['required'] else ''}dataset: {row['source']}; coverage is partial."
         for row in coverage_rows
-        if row["status"] == "missing"
+        if row["status"] in {"missing", "unavailable"}
     ]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -789,6 +804,40 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             join_identifier="Dataset-specific contracts",
         )
         return result, 0 if data["ok"] else 3
+
+    if args.group == "engineering":
+        filters = {
+            key: getattr(args, key)
+            for key in ("api", "field", "lease", "interval_code", "analyte")
+            if getattr(args, key, None) is not None
+        }
+        warnings = []
+        try:
+            data, report_coverage = engineering_report(
+                data_dir, args.action, filters, args.page, args.page_size
+            )
+        except ResearchDataError as error:
+            data = None
+            warnings.append(str(error))
+            report_coverage = {
+                "source": f"engineering/{args.action.replace('-', '_')}.parquet",
+                "family": "engineering", "record_count": None, "status": "unavailable", "required": True,
+            }
+        result = _envelope(
+            command, {**filters, "page": args.page, "page_size": args.page_size}, data,
+            data_dir=data_dir, datasets=[],
+            source_family="Published CX engineering reports",
+            join_identifier={
+                "well-tests": "BSEE 5140/5142 file, page and row. Atlas link by API, lease, field and interval.",
+                "sands": "BOEM Sands Atlas completion crosswalk by field, play number and sand.",
+                "chemistry": "WAR or APM source ID, row, field and character offsets.",
+            }[args.action],
+            units=REPORT_UNITS[args.action],
+            warnings=warnings,
+        )
+        result["coverage"].append(report_coverage)
+        result["provenance"]["datasets"].append(report_coverage["source"])
+        return result, 3 if data is None else 0
 
     if args.group == "flow":
         data, flow_coverage, warnings = flow_context(data_dir, args.lease_numbers)
@@ -1108,7 +1157,10 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             datasets=["boreholes", "war_main"],
             source_family="BSEE Borehole Raw Data and Well Activity Reports",
             join_identifier="API_WELL_NUMBER",
+            warnings=_section_warnings(data),
             units={
+                "rkb_elevation_ft": "ft",
+                "subsea_td_ft": "ft",
                 "surface_latitude": "decimal degrees",
                 "surface_longitude": "decimal degrees",
                 "bottom_latitude": "decimal degrees",
@@ -1243,9 +1295,10 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             {"api_well_number": args.api_well_number, "min_step": args.min_step},
             data,
             data_dir=data_dir,
-            datasets=["azimuth"],
+            datasets=["azimuth", "points", "boreholes"],
             source_family="BSEE directional survey data",
             join_identifier="API Number",
+            warnings=[*data["warnings"], *data["survey_check"]["warnings"]],
             units={"measured_depth": "ft", "DLS": "degrees/100 ft"},
         ), 0
 
@@ -1660,6 +1713,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             datasets=["production", "boreholes"],
             source_family="BSEE OGOR-A production data",
             join_identifier="Api Well Number",
+            warnings=data["warnings"],
             units={
                 "oil_bbl": "bbl",
                 "gas_mcf": "Mcf",
@@ -1795,12 +1849,13 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir=data_dir,
             datasets=[
                 "pipeline_permit_segments",
+                "pipeline_masters",
                 "pipeline_submittals",
                 "structures",
                 "asset_approvals",
                 *FLOW_DATASETS,
             ],
-            source_family="BSEE pipeline source attributes, permits, submittals, structures, and approvals",
+            source_family="BSEE pipeline attributes, Pipeline Masters installation flags, permits, submittals, structures, and approvals",
             join_identifier="segment_number and exact endpoint keys",
             warnings=_section_warnings(data),
         ), 0

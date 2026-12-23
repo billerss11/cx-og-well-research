@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
 
@@ -200,32 +202,163 @@ def well_trajectory(data_dir: Path, api_well_number: str) -> dict[str, Any]:
     return {"metrics": metric_rows[0] if metric_rows else None, "rows": rows}
 
 
+_SURVEY_AXES = ["MD", "TVD", "Longitude", "Latitude"]
+_HEADER_FIELDS = ["REGION_CODE", "BH_TOTAL_MD", "WELL_BORE_TVD", "WELL_TD_SS", "RKB_ELEVATION"]
+_AZIMUTH_DETAIL = {
+    "MD": "measured_depth_ft", "TVD": "source_tvd_ft",
+    "Deviation Angle": "inclination_deg", "Azimuth": "azimuth_deg",
+    "easting": "source_easting_ft", "northing": "source_northing_ft",
+    "Latitude": "latitude", "Longitude": "longitude",
+}
+
+
+def _survey_input(data_dir, api, key, api_column, columns, warnings):
+    available = dataset_columns(data_dir, key)
+    if not available or api_column not in available:
+        reason = "file missing" if not available else f"missing {api_column}"
+        warnings.append(f"{DATASETS[key]}: {reason}.")
+        return None
+    selected = [c for c in columns if c in available]
+    path = sql_literal(parquet_path(data_dir, key).as_posix())
+    frame = duckdb_df(
+        f"SELECT {columns_sql(selected or [api_column])} FROM read_parquet({path}, file_row_number=true) "
+        f'WHERE "{api_column}" = ? ORDER BY file_row_number', [api],
+    ).reindex(columns=selected)
+    for column in frame.columns.difference(["REGION_CODE"]):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    return frame.replace([np.inf, -np.inf], np.nan)
+
+
+def _survey_check(az, points, headers, warnings):
+    can_compare = az is not None and points is not None
+    for name, frame in (("azimuth", az), ("points", points)):
+        if frame is not None:
+            missing = [column for column in _SURVEY_AXES if column not in frame]
+            if missing:
+                warnings.append(f"{DATASETS[name]} lacks {', '.join(missing)}.")
+                can_compare = False
+    header = {}
+    if headers is not None:
+        if len(headers) == 1:
+            header = headers.iloc[0].to_dict()
+            missing = [field for field in _HEADER_FIELDS if field not in header]
+            if missing:
+                warnings.append(f"df_boreholes.parquet lacks {', '.join(missing)}.")
+            elif pd.isna(header["REGION_CODE"]) or header["REGION_CODE"] != "G":
+                warnings.append("Gulf screening requires a borehole header with REGION_CODE G.")
+        else:
+            warnings.append(f"Expected one borehole header for this API, found {len(headers)}.")
+    n_az = len(az) if az is not None else None
+    n_pts = len(points) if points is not None else None
+    az_end = az.iloc[-1] if n_az else {}
+    pt_end = {}
+    if n_pts and "MD" in points and points["MD"].notna().any():
+        pt_end = points.loc[points["MD"].idxmax()]
+
+    def delta(end, reported):
+        if pd.isna(end) or pd.isna(reported):
+            return None
+        return float(Decimal(str(end)) - Decimal(str(reported)))
+
+    total_md, total_tvd = header.get("BH_TOTAL_MD"), header.get("WELL_BORE_TVD")
+    rkb, subsea = header.get("RKB_ELEVATION"), header.get("WELL_TD_SS")
+    md_delta = delta(az_end.get("MD"), total_md)
+    tvd_delta = delta(az_end.get("TVD"), total_tvd)
+    pt_tvd_delta = delta(pt_end.get("TVD"), total_tvd)
+    max_diffs = {}
+    mismatch_count = None
+    if can_compare:
+        # Published row order matters. Joining on rounded MD hides duplicates and reordering.
+        pair_diffs = (az[_SURVEY_AXES] - points[_SURVEY_AXES]).abs()
+        max_diffs = pair_diffs.max().to_dict()
+        matched = pair_diffs.le([0.50000001, 0.50000001, 0.00000051, 0.00000051]).all(axis=1)
+        for frame in (az, points):
+            matched &= frame["Longitude"].between(-180, 180) & frame["Latitude"].between(-90, 90)
+        mismatch_count = int((~matched).sum())
+
+    level = "relative"
+    if warnings:
+        status = "unavailable"
+    elif n_az == 0:
+        status = "no_survey"
+    elif n_az == 1:
+        status = "single_station"
+    elif (any(pd.isna(v) for v in (rkb, total_md, total_tvd, subsea))
+          or min(rkb, total_tvd, subsea) <= 0 or total_tvd - subsea != rkb):
+        status = "header"
+    elif mismatch_count or n_az != points["MD"].nunique():
+        status = "station_mismatch"
+    else:
+        md, tvd = az["MD"], az["TVD"]
+        steps = md.diff().iloc[1:]
+        path_ok = ((md >= 0) & (tvd >= -0.005) & (tvd <= md + 0.01)).all()
+        increments_ok = ((steps > 0) & (tvd.diff().iloc[1:].abs() <= steps + 0.02)).all()
+        if not (path_ok and increments_ok):
+            status = "invalid_path"
+        elif abs(md_delta) <= 0.5 and abs(tvd_delta) <= 0.5 and pt_tvd_delta == 0:
+            status, level = "screened", "strict"
+        else:
+            status = "end_depth"
+            if abs(md_delta) <= 0.5 and abs(tvd_delta) <= 10:
+                level = "estimated"
+
+    return to_jsonable({
+        "status": status, "display_level": level, "warnings": warnings,
+        "azimuth_station_count": n_az, "points_station_count": n_pts,
+        "points_distinct_md_count": points["MD"].nunique() if points is not None and "MD" in points else None,
+        "mismatched_station_count": mismatch_count,
+        "max_paired_md_difference_ft": max_diffs.get("MD"),
+        "max_paired_tvd_difference_ft": max_diffs.get("TVD"),
+        "max_paired_longitude_difference_deg": max_diffs.get("Longitude"),
+        "max_paired_latitude_difference_deg": max_diffs.get("Latitude"),
+        "azimuth_end_md_ft": az_end.get("MD"), "azimuth_end_tvd_ft": az_end.get("TVD"),
+        "points_end_md_ft": pt_end.get("MD"), "points_end_tvd_ft": pt_end.get("TVD"),
+        "header_total_md_ft": total_md, "header_tvd_ft": total_tvd,
+        "header_subsea_td_ft": subsea, "header_rkb_elevation_ft": rkb,
+        "end_md_delta_ft": md_delta, "end_tvd_delta_ft": tvd_delta,
+        "points_end_md_delta_ft": delta(pt_end.get("MD"), total_md),
+        "points_end_tvd_delta_ft": pt_tvd_delta,
+        "datum_note": "Points and borehole depths reference the rig Kelly bushing. "
+                      "BSEE does not specify the Azimuth TVD datum. Agreement supports an inferred "
+                      "common reference. This numerical screen cannot certify a vertical datum.",
+    })
+
+
 def well_trajectory_analysis(
     data_dir: Path,
     api_well_number: str,
     minimum_md_spacing_ft: float = 100.0,
 ) -> dict[str, Any]:
-    trajectory = _trajectory_dataset(data_dir, "df_azimuth.parquet")
-    source_rows = _trajectory_rows(
-        f"""
-        SELECT
-            MD AS measured_depth_ft,
-            TVD AS source_tvd_ft,
-            "Deviation Angle" AS inclination_deg,
-            Azimuth AS azimuth_deg,
-            easting AS source_easting_ft,
-            northing AS source_northing_ft,
-            Latitude AS latitude,
-            Longitude AS longitude
-        FROM read_parquet('{trajectory}')
-        WHERE "API Number" = ?
-          AND MD IS NOT NULL
-          AND "Deviation Angle" IS NOT NULL
-          AND Azimuth IS NOT NULL
-        ORDER BY MD
-        """,
-        [api_well_number],
+    warnings = []
+    az = _survey_input(
+        data_dir, api_well_number, "azimuth", "API Number", _AZIMUTH_DETAIL, warnings,
     )
+    try:
+        points = _survey_input(
+            data_dir, api_well_number, "points", "API Number",
+            ["Survey Point MD", "Survey Point TVD", "Longitude", "Latitude"], warnings,
+        )
+    except (duckdb.Error, OSError):
+        points = None
+        warnings.append("Cannot read df_points.parquet. The station comparison is unavailable.")
+    if points is not None:
+        points = points.rename(columns={"Survey Point MD": "MD", "Survey Point TVD": "TVD"})
+    headers = _survey_input(
+        data_dir, api_well_number, "boreholes", "API_WELL_NUMBER",
+        _HEADER_FIELDS, warnings,
+    )
+    survey_check = _survey_check(az, points, headers, warnings)
+    source_rows = []
+    analysis_warnings = []
+    if az is not None:
+        missing = [name for name in ("Deviation Angle", "Azimuth", "easting", "northing") if name not in az]
+        if missing:
+            analysis_warnings.append(
+                f"df_azimuth.parquet lacks {', '.join(missing)}. Trajectory diagnostics are incomplete."
+            )
+        az = az.reindex(columns=_AZIMUTH_DETAIL)
+        valid = az.dropna(subset=["MD", "Deviation Angle", "Azimuth"]).sort_values("MD", kind="stable")
+        source_rows = to_jsonable(valid.rename(columns=_AZIMUTH_DETAIL).to_dict("records"))
 
     analyzed_rows: list[dict[str, Any]] = []
     for row in source_rows:
@@ -381,6 +514,8 @@ def well_trajectory_analysis(
     ]
     return {
         "minimum_md_spacing_ft": minimum_md_spacing_ft,
+        "survey_check": survey_check,
+        "warnings": analysis_warnings,
         "summary": {
             "source_station_count": len(source_rows),
             "analyzed_station_count": len(result_rows),

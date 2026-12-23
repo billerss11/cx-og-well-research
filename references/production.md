@@ -6,6 +6,10 @@
 
 The selected-period `summary`/`totals` and `full_range_summary`/`full_range_totals` have different scopes. Missing reported months are not invented as zero observations. Use reported dates and row counts when describing coverage.
 
+If a contributing stream lacks a product volume, the combined volume and rate for that product and month are unknown. Totals sum complete months for each product. A series with observations but no complete month for a product has a null total for that product. Comparison totals use whole-well months even when the display groups streams by completion, interval or product.
+
+Check warnings for counts of incomplete months before quoting totals. The dossier sums `Days On Prod` across source rows. Concurrent streams can count the same day more than once.
+
 Whole-well and comparison rates divide monthly volume by calendar days. Individual stream rates divide by reported producing days only when those days are present, consistent, positive, and no greater than the month length. Invalid reported days leave rates null and preserve volumes; inspect `rate_status`. Do not average differently based daily rates or equate production completion names with regulatory EOR completion IDs.
 
 Units: oil/water bbl, gas Mcf, daily oil/water bbl/day, daily gas Mcf/day. Rates are not interchangeable with monthly volumes.

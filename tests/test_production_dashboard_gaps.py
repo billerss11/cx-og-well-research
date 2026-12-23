@@ -12,6 +12,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from well_research_dashboard import dashboard
+from well_research_production import build_completion_reconciliation, build_production_summary
 from well_research_production_queries import (
     production_comparison,
     well_production,
@@ -169,6 +170,80 @@ def test_production_date_window_trim_and_totals_match_visible_rows(
     assert series["full_range_summary"]["months"] == 125
     assert result["totals"]["oil_bbl"] == 2.0
     assert result["full_range_totals"]["oil_bbl"] > result["totals"]["oil_bbl"]
+
+
+@pytest.fixture
+def incomplete_production(tmp_path: Path) -> Path:
+    pd.DataFrame([{
+        "API_WELL_NUMBER": API, "WELL_NAME": "Test",
+        "WELL_NAME_SUFFIX": "", "COMPANY_NAME": "Operator",
+    }]).to_parquet(tmp_path / "df_boreholes.parquet", index=False)
+    pd.DataFrame({
+        "Api Well Number": API,
+        "Production Date": pd.to_datetime(["2025-01-01"] * 3 + ["2025-02-01", None]),
+        "Completion Name": ["A", "A", "B", "A", "A"],
+        "Production Interval Code": "1",
+        "Product Code": "O",
+        "Monthly Oil Volume": [10, 1, None, 8, 999],
+        "Monthly Gas Volume": [1, None, 3, None, 999],
+        "Monthly Water Volume": 0,
+        "Days On Prod": 10,
+        "Well Status Code": "1",
+        "Operator Name": "Operator",
+        "First Production Date": pd.Timestamp("2025-01-01"),
+    }).to_parquet(tmp_path / "df_gom_production.parquet", index=False)
+    return tmp_path
+
+
+def test_missing_volumes_only_count_complete_months_per_product(incomplete_production: Path) -> None:
+    well = well_production(incomplete_production, API, trim_inactive=True)
+    january, february = well["rows"]
+    assert (january["oil_bbl"], january["gas_mcf"], january["water_bbl"]) == (None, None, 0)
+    assert (january["oil_bpd"], january["gas_mcfpd"], january["water_bpd"]) == (None, None, 0)
+    assert february["oil_bpd"] == pytest.approx(8 / 28)
+    assert well["summary"] == {"months": 2, "oil_bbl": 8, "gas_mcf": None, "water_bbl": 0}
+    assert any("oil_bbl" in warning and "1 of 2" in warning for warning in well["warnings"])
+    stream = next(s for s in well["streams"] if s["completion_name"] == "A")
+    assert stream["rows"][0]["oil_bpd"] == pytest.approx(11 / 10)
+    assert stream["rows"][0]["gas_mcf"] is None
+    assert stream["rows"][0]["gas_mcfpd"] is None
+
+    for group in ("well", "product", "interval", "completion"):
+        comparison = production_comparison(
+            incomplete_production, [API, "999999999999"], group, date_to="2025-01-01", trim_inactive=True,
+        )
+        totals = comparison["totals"]
+        assert (totals["oil_bbl"], totals["gas_mcf"], totals["water_bbl"]) == (None, None, 0)
+        assert comparison["full_range_totals"]["oil_bbl"] == 8
+        assert comparison["full_range_totals"]["gas_mcf"] is None
+        assert any("1 of 1 in the selected period" in warning for warning in comparison["warnings"])
+        first = comparison["series"][0]["rows"][0]
+        assert first["gas_mcfpd"] is None
+        if group == "completion":
+            assert first["oil_bpd"] == pytest.approx(11 / 31)
+        else:
+            assert first["oil_bpd"] is None
+
+
+def test_dossier_uses_complete_months_for_totals_and_peaks(incomplete_production: Path) -> None:
+    path = incomplete_production / "df_gom_production.parquet"
+    production = pd.read_parquet(path)
+    production["Monthly Gas Volume"] = production["Monthly Gas Volume"].astype("string").fillna("unknown")
+    production.to_parquet(path, index=False)
+    summary = build_production_summary(incomplete_production, API)
+    assert summary["totals"]["Monthly Oil Volume"] == 8
+    assert summary["totals"]["Monthly Water Volume"] == 0
+    assert summary["totals"]["Monthly Gas Volume"] is None
+    assert summary["peak_months"]["Monthly Oil Volume"] == {
+        "date": pd.Timestamp("2025-02-01"), "value": 8,
+    }
+    assert summary["peak_months"]["Monthly Gas Volume"] == {"date": None, "value": None}
+
+    section = build_completion_reconciliation(incomplete_production, API, 10)
+    a, b = section["production"]["combinations"]
+    assert a["source_row_count"] == 4
+    assert (a["oil_volume"], a["gas_volume"], a["water_volume"]) == (19, None, 0)
+    assert (b["oil_volume"], b["gas_volume"], b["water_volume"]) == (None, 3, 0)
 
 
 def _write_dashboard_sources(directory: Path) -> None:

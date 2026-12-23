@@ -3,9 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from well_research_current import (
+    coverage,
     pipeline_detail,
     platform_detail,
     search_pipelines,
+    search_platforms,
+    well_documents_page,
 )
 from well_research_flow import flow_context
 
@@ -170,6 +173,39 @@ def test_platform_approval_excludes_ambiguous_full_key(tmp_path, write_parquet):
         "df_platform_authority_history.parquet" in warning
         for warning in result["warnings"]
     )
+
+
+def test_platform_lifecycle_uses_exact_register_dates_when_gis_dates_are_missing(
+    tmp_path, write_parquet, monkeypatch
+):
+    structures = [
+        dict(_structure(1332, 1, "G1", "MC", "1", "A"),
+             INSTALL_DATE="1/21/2004", REMOVAL_DATE="2026-11-27"),
+        dict(_structure(1332, 2, "G1", "MC", "1", "B"),
+             INSTALL_DATE="invalid", REMOVAL_DATE=""),
+    ]
+    for row in structures:
+        row.update(STRUC_TYPE_CODE="PLAT", BUS_ASC_NAME="Operator", FIELD_NAME_CODE="MC",
+                   WATER_DEPTH=10, MAJ_STRUC_FLAG="Y", MANNED_24_HR_FL="N")
+    write_parquet(tmp_path, "df_gom_structure.parquet", structures)
+    source = [
+        {"COMPLEX_ID_NUM": 1332, "STRUCTURE_NUMBER": 1, "INSTALL_DATE": "2004-01-23"},
+        {"COMPLEX_ID_NUM": 1332, "STRUCTURE_NUMBER": 2, "REMOVAL_DATE": ""},
+    ]
+    for gis in (source, None):
+        monkeypatch.setattr("well_research_current._gdb_property_rows", lambda *args: (gis, []))
+        removed = search_platforms(tmp_path, status="removed")["rows"]
+        active = search_platforms(tmp_path, status="active")["rows"]
+        assert [row["structure_number"] for row in removed] == [1]
+        assert [row["structure_number"] for row in active] == [2]
+        assert active[0]["install_date"] is None and active[0]["removal_date"] is None
+        expected = {
+            "install_date": "2004-01-23" if gis else "2004-01-21",
+            "removal_date": "2026-11-27",
+            "status": "removed",
+        }
+        assert {k: removed[0][k] for k in expected} == expected
+        assert platform_detail(tmp_path, 1332, 1, None)["lifecycle"] == expected
 
 
 def test_platform_detail_joins_authority_incidents_and_reports_sampling(
@@ -432,3 +468,67 @@ def test_pipeline_detail_attaches_flow_context(tmp_path, write_parquet):
     assert result["flow_coverage"]["status"] == "available"
     assert result["flow_context"]["leases"][0]["lease_number"] == "G00001"
     assert result["sampling"]["sample_limit"] is None
+
+
+def test_documents_preserve_frs_date_basis_and_order(tmp_path, write_parquet):
+    base = {
+        "API": "123", "DOC_TYPE": "Report", "FILE_EXT": "PDF", "FILE_SIZE": 42,
+        "LEASE": "G1", "AREA": "MC", "BLOCK": "10",
+    }
+    dates = [
+        ("created", "1/2/2001", "12/31/2020"),
+        ("date", None, "5/21/1997"),
+        ("time", None, "5/21/1997 2:04:05 PM"),
+        ("iso", None, "1997-05-20"),
+        ("invalid", None, "5/40/1997"),
+    ]
+    write_parquet(tmp_path, "df_frs_files_list.parquet", [
+        dict(base, DOC_ID=identifier, CREATED_DATE=created, RUN_DATE=run)
+        for identifier, created, run in dates
+    ])
+    rows = well_documents_page(tmp_path, "123", source="FRS")["rows"]
+    assert [(r["document_id"], r["document_date"], r["document_date_basis"]) for r in rows] == [
+        ("created", "2001-01-02T00:00:00", "CREATED_DATE"),
+        ("time", "1997-05-21T14:04:05", "RUN_DATE"),
+        ("date", "1997-05-21T00:00:00", "RUN_DATE"),
+        ("iso", "1997-05-20T00:00:00", "RUN_DATE"),
+        ("invalid", None, None),
+    ]
+
+
+def test_pipeline_installation_burial_uses_exact_master_flags(tmp_path, write_parquet):
+    cases = {
+        "1": ("Y", "Buried", "reported"), "2": ("N", "Not buried", "reported"),
+        "3": ("S", "Self-burial", "reported"), "4": ("W", "Waiver", "reported"),
+        "5": ("T", "Unknown code", "unknown_code"), "6": (None, "Not reported", "not_reported"),
+        "7": ("  ", "Not reported", "not_reported"),
+    }
+    write_parquet(tmp_path, "df_pipeline_permit_segments.parquet", [
+        _permit(segment, "OIL") for segment in [*cases, "11"]
+    ])
+    write_parquet(tmp_path, "df_pipeline_masters.parquet", [
+        {"SEGMENT_NUM": int(segment), "BUR_DSGN_FL": code}
+        for segment, (code, _, _) in cases.items()
+    ])
+    for segment, expected in cases.items():
+        burial = pipeline_detail(tmp_path, segment)["installation_burial"]
+        assert (burial["raw_code"], burial["meaning"], burial["status"]) == expected
+        assert burial["source"] == "df_pipeline_masters.parquet"
+        assert burial["field"] == "BUR_DSGN_FL"
+    assert pipeline_detail(tmp_path, "11")["installation_burial"]["status"] == "no_matching_segment"
+
+
+def test_pipeline_installation_burial_tolerates_unavailable_masters(tmp_path, write_parquet):
+    write_parquet(tmp_path, "df_pipeline_permit_segments.parquet", [_permit("1", "OIL")])
+    for broken_schema in (False, True):
+        if broken_schema:
+            write_parquet(tmp_path, "df_pipeline_masters.parquet", [{"SEGMENT_NUM": 1}])
+            assert coverage(tmp_path, ["pipeline_masters"])[0]["status"] == "unavailable"
+        result = pipeline_detail(tmp_path, "1")
+        assert result["segment"]["product_code"] == "OIL"
+        assert result["installation_burial"]["status"] == "source_unavailable"
+        assert any("df_pipeline_masters.parquet" in warning for warning in result["warnings"])
+
+    (tmp_path / "df_pipeline_masters.parquet").write_bytes(b"invalid parquet")
+    assert pipeline_detail(tmp_path, "1")["installation_burial"]["status"] == "source_unavailable"
+    assert coverage(tmp_path, ["pipeline_masters"])[0]["status"] == "unavailable"
