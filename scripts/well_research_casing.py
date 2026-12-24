@@ -15,6 +15,34 @@ from well_research_core import *
 from well_research_decom import latest_version_rows, numeric_max, numeric_set
 
 
+def war_casing_sql(data_dir: Path, *, limit_to_reports: bool = False) -> str:
+    """Pair WAR specifications and depths. Bind the requested report IDs as $1 when scoped."""
+    where = "WHERE CAST(SN_WAR_FK AS VARCHAR) IN (SELECT UNNEST($1))" if limit_to_reports else ""
+    return f"""
+        WITH specifications AS (
+            SELECT *, count(*) OVER (PARTITION BY SN_WAR_FK, SN_WAR_CSNG_INTV) AS spec_count
+            FROM (SELECT DISTINCT * FROM {parquet_sql(data_dir, "war_tubular")} {where})
+        ), depths AS (
+            SELECT *, count(*) OVER segment AS depth_count, row_number() OVER segment AS depth_index
+            FROM (
+                SELECT DISTINCT SN_WAR_FK, SN_WAR_CSNG_INTV_FK, CSNG_SETTING_TOP_MD, CSNG_SETTING_BOTM_MD
+                FROM {parquet_sql(data_dir, "war_tubular_prop")} {where}
+            )
+            WINDOW segment AS (PARTITION BY SN_WAR_FK, SN_WAR_CSNG_INTV_FK)
+        )
+        SELECT spec.* EXCLUDE (spec_count),
+               spec.spec_count > 1 AND coalesce(depth.depth_count, 0) > 1 AS ambiguous_depth,
+               CASE WHEN NOT ambiguous_depth THEN depth.CSNG_SETTING_TOP_MD END AS CSNG_SETTING_TOP_MD,
+               CASE WHEN NOT ambiguous_depth THEN depth.CSNG_SETTING_BOTM_MD END AS CSNG_SETTING_BOTM_MD
+        FROM specifications AS spec
+        LEFT JOIN depths AS depth
+          ON spec.SN_WAR_FK = depth.SN_WAR_FK
+         AND CAST(spec.SN_WAR_CSNG_INTV AS VARCHAR) = depth.SN_WAR_CSNG_INTV_FK
+         -- Keep each specification once when multiple depth pairs cannot be assigned.
+         AND (spec.spec_count = 1 OR depth.depth_index = 1)
+    """
+
+
 def build_casing_comparison(apd_casing: pd.DataFrame, war_casing: pd.DataFrame, limit: int) -> dict[str, Any]:
     result = {
         "records": int(len(apd_casing) + len(war_casing)),
@@ -120,7 +148,7 @@ def build_global_casing_search(
             "LEASE",
         ]:
             if col in casing.columns:
-                haystack = haystack + " " + casing[col].fillna("").astype(str)
+                haystack = haystack + " " + casing[col].astype("string").fillna("")
         casing = casing[haystack.str.casefold().str.contains(filter_text.casefold(), na=False)]
 
     wells = []
@@ -181,6 +209,7 @@ def casing_output_columns() -> list[str]:
         "CASING_GRADE",
         "TOP_MD",
         "BOTTOM_MD",
+        "ambiguous_depth",
     ]
 
 
@@ -254,26 +283,26 @@ def load_global_war_casing(data_dir: Path) -> pd.DataFrame:
         )
     df = duckdb_df(
         f"""
-        SELECT DISTINCT
-            main.API_WELL_NUMBER,
-            main.SN_WAR AS Source_Record_Id,
-            main.WAR_END_DT AS Record_Date,
+        WITH reports AS (
+            SELECT DISTINCT main.API_WELL_NUMBER, main.SN_WAR, main.WAR_END_DT, {bore_cols}
+            FROM {parquet_sql(data_dir, "war_main")} main
+            {bore_join}
+            WHERE main.API_WELL_NUMBER IS NOT NULL
+        )
+        SELECT
+            reports.* EXCLUDE (SN_WAR, WAR_END_DT),
+            reports.SN_WAR AS Source_Record_Id,
+            reports.WAR_END_DT AS Record_Date,
             summ.CSNG_INTV_TYPE_CD AS Casing_Type,
             NULL AS Casing_Name,
             summ.CASING_SIZE,
             summ.CASING_WEIGHT,
             summ.CASING_GRADE,
-            prop.CSNG_SETTING_TOP_MD AS TOP_MD,
-            prop.CSNG_SETTING_BOTM_MD AS BOTTOM_MD,
-            {bore_cols},
+            summ.CSNG_SETTING_TOP_MD AS TOP_MD,
+            summ.CSNG_SETTING_BOTM_MD AS BOTTOM_MD,
+            summ.ambiguous_depth,
             'WAR' AS DATA_SOURCE
-        FROM {parquet_sql(data_dir, "war_main")} main
-        JOIN {parquet_sql(data_dir, "war_tubular")} summ ON main.SN_WAR = summ.SN_WAR_FK
-        JOIN {parquet_sql(data_dir, "war_tubular_prop")} prop
-            ON summ.SN_WAR_FK = prop.SN_WAR_FK
-           AND summ.SN_WAR_CSNG_INTV = prop.SN_WAR_CSNG_INTV_FK
-        {bore_join}
-        WHERE main.API_WELL_NUMBER IS NOT NULL
+        FROM reports JOIN ({war_casing_sql(data_dir)}) summ ON reports.SN_WAR = summ.SN_WAR_FK
         """
     )
     if df.empty:
@@ -292,7 +321,7 @@ def build_apd_casing(data_dir: Path, apd: pd.DataFrame) -> pd.DataFrame:
     submission_columns = ["SN_APD"]
     if "APD_SUB_STATUS_DT" in apd.columns:
         submission_columns.append("APD_SUB_STATUS_DT")
-    main = apd[submission_columns].copy()
+    main = apd[submission_columns].drop_duplicates().copy()
     main["Submission_Date"] = parse_datetime(main.get("APD_SUB_STATUS_DT"))
     main = main.sort_values("Submission_Date")
     main["Submission_Version"] = pd.factorize(main["SN_APD"])[0] + 1
@@ -348,7 +377,7 @@ def build_apd_casing(data_dir: Path, apd: pd.DataFrame) -> pd.DataFrame:
 def build_war_casing(data_dir: Path, war_main: pd.DataFrame) -> pd.DataFrame:
     if war_main.empty or "SN_WAR" not in war_main.columns:
         return pd.DataFrame()
-    main = war_main[["SN_WAR", "WAR_END_DT"]].copy()
+    main = war_main[["SN_WAR", "WAR_END_DT"]].drop_duplicates().copy()
     main["Report_End_Date"] = parse_datetime(main["WAR_END_DT"])
     dated = main[main["Report_End_Date"].notna()].sort_values("Report_End_Date").copy()
     if not dated.empty:
@@ -361,7 +390,6 @@ def build_war_casing(data_dir: Path, war_main: pd.DataFrame) -> pd.DataFrame:
     sn_wars = [str(v) for v in main["SN_WAR"].dropna().astype(str)]
     if not sn_wars:
         return pd.DataFrame()
-    placeholders = ", ".join(["?"] * len(sn_wars))
     out = duckdb_df(
         f"""
         SELECT
@@ -370,15 +398,12 @@ def build_war_casing(data_dir: Path, war_main: pd.DataFrame) -> pd.DataFrame:
             summ.CASING_SIZE,
             summ.CASING_WEIGHT,
             summ.CASING_GRADE,
-            prop.CSNG_SETTING_TOP_MD,
-            prop.CSNG_SETTING_BOTM_MD
-        FROM {parquet_sql(data_dir, "war_tubular")} summ
-        JOIN {parquet_sql(data_dir, "war_tubular_prop")} prop
-            ON CAST(summ.SN_WAR_FK AS VARCHAR) = CAST(prop.SN_WAR_FK AS VARCHAR)
-           AND CAST(summ.SN_WAR_CSNG_INTV AS VARCHAR) = CAST(prop.SN_WAR_CSNG_INTV_FK AS VARCHAR)
-        WHERE CAST(summ.SN_WAR_FK AS VARCHAR) IN ({placeholders})
+            summ.CSNG_SETTING_TOP_MD,
+            summ.CSNG_SETTING_BOTM_MD,
+            summ.ambiguous_depth
+        FROM ({war_casing_sql(data_dir, limit_to_reports=True)}) summ
         """,
-        sn_wars,
+        [sn_wars],
     )
     if out.empty:
         return pd.DataFrame()
@@ -397,6 +422,7 @@ def build_war_casing(data_dir: Path, war_main: pd.DataFrame) -> pd.DataFrame:
         "CASING_GRADE",
         "CSNG_SETTING_TOP_MD",
         "CSNG_SETTING_BOTM_MD",
+        "ambiguous_depth",
     ]
     out = out[[c for c in cols if c in out.columns]].copy()
     for col in ["CASING_SIZE", "CASING_WEIGHT", "CSNG_SETTING_TOP_MD", "CSNG_SETTING_BOTM_MD"]:

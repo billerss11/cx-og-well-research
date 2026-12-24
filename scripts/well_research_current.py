@@ -18,7 +18,7 @@ from well_research_casing import (
     build_global_casing_search,
     build_war_casing,
 )
-from well_research_config import DATASET_CATALOG, DATASETS
+from well_research_config import DATASET_CATALOG, DATASETS, DEFAULT_MD_SPACING_FT
 from well_research_core import (
     columns_sql,
     dataset_columns,
@@ -3318,7 +3318,7 @@ def _search_pipelines_parquet(
             SELECT *,
                 ROW_NUMBER() OVER (
                     PARTITION BY CAST(segment_number AS VARCHAR)
-                    ORDER BY approved_date DESC NULLS LAST, source_row_number DESC
+                    ORDER BY approved_date DESC NULLS LAST, source_row_number
                 ) AS version_rank
             FROM {parquet_sql(data_dir, "pipeline_permit_segments")}
             {where}
@@ -3512,7 +3512,7 @@ def pipeline_detail(
         SELECT *
         FROM {parquet_sql(data_dir, "pipeline_permit_segments")}
         WHERE CAST(segment_number AS VARCHAR) = ?
-        ORDER BY approved_date DESC NULLS LAST, source_row_number DESC
+        ORDER BY approved_date DESC NULLS LAST, source_row_number
         """,
         [segment_number],
     )
@@ -4197,7 +4197,7 @@ def build_dossier(
     sample_limit: int,
     *,
     sections: list[str] | None = None,
-    min_step: float = 100.0,
+    min_step: float = DEFAULT_MD_SPACING_FT,
 ) -> dict[str, Any]:
     legacy = build_legacy_dossier(
         data_dir,

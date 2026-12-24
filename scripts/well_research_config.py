@@ -1,6 +1,9 @@
 """Dataset contracts, units, aliases, and research presets."""
 
 
+DEFAULT_MD_SPACING_FT = 10.0
+
+
 FAMILY_CONTRACTS = {
     "wells": {
         "identifiers": ("API_WELL_NUMBER",),

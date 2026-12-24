@@ -455,6 +455,18 @@ def test_pipeline_products_use_or_semantics_for_comma_and_list_values(
     }
 
 
+def test_pipeline_pressure_uses_first_source_row_on_tied_approval_dates(tmp_path, write_parquet):
+    permit = _permit("6", "OIL")
+    write_parquet(tmp_path, "df_pipeline_permit_segments.parquet", [
+        {**permit, "source_row_number": 2, "maop_psi": "900"},
+        {**permit, "source_row_number": 1, "maop_psi": "1440"},
+    ])
+    detail = pipeline_detail(tmp_path, "6")
+    assert detail["segment"]["maop_psi"] == "1440"
+    assert [r["maop_psi"] for r in detail["permit_history"]["rows"]] == ["1440", "900"]
+    assert search_pipelines(tmp_path)["rows"][0]["maop_psi"] == "1440"
+
+
 def test_pipeline_detail_attaches_flow_context(tmp_path, write_parquet):
     write_parquet(
         tmp_path,

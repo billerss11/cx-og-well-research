@@ -88,6 +88,14 @@ def test_parser_exposes_every_public_command(arguments, command):
     assert actual == command
 
 
+@pytest.mark.parametrize("action", ["trajectory-analysis", "dossier"])
+def test_desktop_spacing_is_default_but_can_be_overridden(action):
+    parser = build_parser()
+    command = ["well", action, "608074007202"]
+    assert parser.parse_args(command).min_step == 10
+    assert parser.parse_args([*command, "--min-step", "100"]).min_step == 100
+
+
 def test_configure_saves_valid_data_folder_locally(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir()

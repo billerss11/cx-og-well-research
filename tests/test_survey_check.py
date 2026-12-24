@@ -17,6 +17,7 @@ def surveys(tmp_path):
         "API Number": API, "MD": [0.0, 100.0, 200.0], "TVD": [0.0, 90.0, 180.5],
         "Deviation Angle": [0.0, None, 0.0], "Azimuth": 0.0,
         "Longitude": -90.0000005, "Latitude": 27.1, "easting": 0, "northing": 0,
+        "Longitude_WGS84": -90.0001, "Latitude_WGS84": 27.1002,
     })
     points = az[["API Number", "MD", "TVD", "Latitude", "Longitude"]].rename(
         columns={"MD": "Survey Point MD", "TVD": "Survey Point TVD"})
@@ -34,6 +35,7 @@ def check(path):
 def test_full_survey_order_and_signed_deltas_survive_preview(surveys):
     result = trajectory_analysis(surveys, API, min_step=300, limit=1)
     assert len(result["rows"]) == 1 and result["row_count"] == 2
+    assert result["rows"][0]["longitude"] == -90.0001
     screen = result["survey_check"]
     assert (screen["status"], screen["display_level"]) == ("screened", "strict")
     assert screen["azimuth_station_count"] == screen["points_station_count"] == 3

@@ -4,4 +4,6 @@ Commands: `casing search <sizes> [--source any|apd|war] [--match all|any] [--tol
 
 APD is planned; WAR/tubular is reported actual. Never merge their claims. Report requested sizes/tolerance, source, match mode, API count, representative depths, and units.
 
-Comparison uses latest APD and WAR snapshots. Older WARs may contain strings absent from the latest; use full `war_casing` for all reported installed strings.
+Compare the same report ID and version. In `well casing-analysis`, `string_count` counts rows. One specification can span several depth intervals. If several specifications share several depth intervals, each specification appears once with `ambiguous_depth` set to true and its depths left blank. Never assign a depth to a specific string in that case. The maximum depth covers only the rows with an identifiable bottom depth.
+
+Comparison uses the latest APD and WAR snapshots. Check `war_casing` for strings that appear only in earlier reports.

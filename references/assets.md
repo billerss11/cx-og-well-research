@@ -14,4 +14,6 @@ Read `data.installation_burial` for the Pipeline Masters installation flag `BUR_
 
 For engineering/regulatory questions inspect `segment` and `permit_history.rows`. Preserve `cathodic_code`, MAOP, water depth, ROW/authority/bidirectional codes, lifecycle dates, endpoints, status, size, product, and operator. Cathodic code is raw: null = “not reported”; never infer/decode without an authoritative source.
 
+Report `maop_psi` as the permit's maximum allowable operating pressure in psi. The permit may store it as text. A blank value means unreported. Preserve a reported zero. If several approvals share the latest date, the desktop and CLI show the first source row. Check `permit_history.rows` for the other entries.
+
 Preserve exact complex/structure/segment IDs. Keep complex-level approvals separate from structure matches. If source and latest-permit statuses differ, report both with provenance. Missing enrichment means partial coverage. Keep asset queries attribute-only; exclude geometry, rendered maps, and map-only coordinate fields.

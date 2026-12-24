@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from well_research_casing import build_global_casing_search, parse_casing_sizes
-from well_research_config import DATASET_CATALOG, INCIDENT_TERMS
+from well_research_config import DATASET_CATALOG, DEFAULT_MD_SPACING_FT, INCIDENT_TERMS
 from well_research_core import (
     build_ranked_dataset,
     describe_table,
@@ -295,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     dossier = well_commands.add_parser("dossier")
     dossier.add_argument("api_well_number", type=_api)
     dossier.add_argument("--sections", help="Comma-separated section names.")
-    dossier.add_argument("--min-step", type=float, default=100.0)
+    dossier.add_argument("--min-step", type=float, default=DEFAULT_MD_SPACING_FT)
     raw = well_commands.add_parser("raw")
     raw.add_argument("api_well_number", type=_api)
     raw.add_argument("dataset", choices=sorted(RAW_DATASETS))
@@ -337,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
             section_parser.add_argument("--product")
     trajectory_analysis_parser = well_commands.add_parser("trajectory-analysis")
     trajectory_analysis_parser.add_argument("api_well_number", type=_api)
-    trajectory_analysis_parser.add_argument("--min-step", type=float, default=100.0)
+    trajectory_analysis_parser.add_argument("--min-step", type=float, default=DEFAULT_MD_SPACING_FT)
     casing_parser = well_commands.add_parser("casing")
     casing_parser.add_argument("api_well_number", type=_api)
     casing_parser.add_argument("--page", type=_bounded_int(1, 1_000_000), default=1)

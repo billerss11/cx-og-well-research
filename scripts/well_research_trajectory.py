@@ -15,15 +15,36 @@ import pandas as pd
 from well_research_config import *
 from well_research_core import *
 
+_WGS84_COLUMNS = ("Longitude_WGS84", "Latitude_WGS84")
+_SOURCE_COLUMNS = ("Longitude", "Latitude")
+_RAW_COORDINATE_NOTE = "Published WGS84 station coordinates are unavailable. Latitude and longitude use the original source datum."
+
+
+def _minimum_curvature_step(delta_md, inclination_1_deg, azimuth_1_deg, inclination_2_deg, azimuth_2_deg):
+    """Return east, north and vertical increments in feet, then dogleg severity in degrees/100 ft."""
+    inc1, inc2 = math.radians(inclination_1_deg), math.radians(inclination_2_deg)
+    az1, az2 = math.radians(azimuth_1_deg), math.radians(azimuth_2_deg)
+    cos_dogleg = math.cos(inc1) * math.cos(inc2) + math.sin(inc1) * math.sin(inc2) * math.cos(az2 - az1)
+    dogleg = math.acos(max(-1.0, min(1.0, cos_dogleg)))
+    ratio = 1.0 if abs(dogleg) < 1e-12 else 2.0 / dogleg * math.tan(dogleg / 2.0)
+    east = delta_md / 2 * (math.sin(inc1) * math.sin(az1) + math.sin(inc2) * math.sin(az2)) * ratio
+    north = delta_md / 2 * (math.sin(inc1) * math.cos(az1) + math.sin(inc2) * math.cos(az2)) * ratio
+    vertical = delta_md / 2 * (math.cos(inc1) + math.cos(inc2)) * ratio
+    return east, north, vertical, math.degrees(dogleg) * 100.0 / delta_md
+
 
 def dls_analysis(azimuth: pd.DataFrame, min_step: float, limit: int) -> dict[str, Any]:
+    if not 0 < min_step < float("inf"):
+        raise ValueError("Minimum MD spacing must be a positive finite value")
     if azimuth.empty or not {"MD", "Deviation Angle", "Azimuth"}.issubset(azimuth.columns):
         return {"records": int(len(azimuth)), "available": False, "units": AZIMUTH_DLS_UNITS}
 
-    df = azimuth.sort_values("MD").copy()
+    df = azimuth.copy()
     for col in ["MD", "Deviation Angle", "Azimuth"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["MD", "Deviation Angle", "Azimuth"])
+    df = df.dropna(subset=["MD", "Deviation Angle", "Azimuth"]).sort_values("MD", kind="stable", ignore_index=True)
+    if df.empty:
+        return {"records": 0, "available": False, "units": AZIMUTH_DLS_UNITS}
     df["MD_Diff"] = df["MD"].diff()
     df["Is_MD_Problematic"] = (df["MD_Diff"] < min_step) & (df["MD_Diff"] > 0)
 
@@ -31,7 +52,7 @@ def dls_analysis(azimuth: pd.DataFrame, min_step: float, limit: int) -> dict[str
     last_md = None
     for idx, row in df.iterrows():
         md = row["MD"]
-        if last_md is None or md - last_md >= min_step or idx == df.index[-1]:
+        if last_md is None or (md > last_md and (md - last_md >= min_step or idx == df.index[-1])):
             selected.append(idx)
             last_md = md
     used = df.loc[selected].copy()
@@ -44,20 +65,13 @@ def dls_analysis(azimuth: pd.DataFrame, min_step: float, limit: int) -> dict[str
         prev = used.iloc[i - 1]
         cur = used.iloc[i]
         delta_md = float(cur["MD"] - prev["MD"])
-        inc1 = math.radians(float(prev["Deviation Angle"]))
-        inc2 = math.radians(float(cur["Deviation Angle"]))
-        azi1 = math.radians(float(prev["Azimuth"] % 360))
-        azi2 = math.radians(float(cur["Azimuth"] % 360))
-        cos_dl = math.cos(inc2 - inc1) - math.sin(inc1) * math.sin(inc2) * (1 - math.cos(azi2 - azi1))
-        cos_dl = max(-1.0, min(1.0, cos_dl))
-        dogleg = math.acos(cos_dl)
-        dls_values.append(math.degrees(dogleg) * 100 / delta_md if delta_md else np.nan)
-        rf = 1.0 if abs(dogleg) < 1e-12 else 2 / dogleg * math.tan(dogleg / 2)
-        north.append(
-            north[-1] + delta_md / 2 * (math.sin(inc1) * math.cos(azi1) + math.sin(inc2) * math.cos(azi2)) * rf
+        dx, dy, dz, dls = _minimum_curvature_step(
+            delta_md, prev["Deviation Angle"], prev["Azimuth"], cur["Deviation Angle"], cur["Azimuth"],
         )
-        east.append(east[-1] + delta_md / 2 * (math.sin(inc1) * math.sin(azi1) + math.sin(inc2) * math.sin(azi2)) * rf)
-        tvd.append(tvd[-1] + delta_md / 2 * (math.cos(inc1) + math.cos(inc2)) * rf)
+        east.append(east[-1] + dx)
+        north.append(north[-1] + dy)
+        tvd.append(tvd[-1] + dz)
+        dls_values.append(dls)
 
     used["DLS"] = dls_values
     used["Calc_TVD_ft"] = tvd
@@ -109,6 +123,20 @@ def lon_lat_to_local_offsets_ft(longitude: pd.Series, latitude: pd.Series) -> tu
     return east, north
 
 
+def _wgs84_offsets_ft(longitude, latitude):
+    """Ground offsets from the first published station, in feet."""
+    from pyproj import Geod
+
+    lon = np.asarray(longitude, dtype=float)
+    lat = np.asarray(latitude, dtype=float)
+    bearing, _, distance_m = Geod(ellps="WGS84").inv(
+        [lon[0]] * len(lon), [lat[0]] * len(lat), lon, lat,
+    )
+    azimuth = np.radians(bearing)
+    distance_ft = np.asarray(distance_m) / 0.3048
+    return distance_ft * np.sin(azimuth), distance_ft * np.cos(azimuth)
+
+
 def standard_wellpath_metrics(points: pd.DataFrame) -> dict[str, Any]:
     if points.empty or "Survey Point TVD" not in points.columns:
         return {}
@@ -119,7 +147,13 @@ def standard_wellpath_metrics(points: pd.DataFrame) -> dict[str, Any]:
     final_tvd = float(tvd_values.iloc[-1])
     tvd_delta = final_tvd - first_tvd
 
-    if {"Longitude", "Latitude"}.issubset(p.columns):
+    dx = dy = None
+    if set(_WGS84_COLUMNS).issubset(p.columns):
+        endpoints = p.iloc[[0, -1]]
+        east, north = _wgs84_offsets_ft(endpoints["Longitude_WGS84"], endpoints["Latitude_WGS84"])
+        dx, dy = float(east[-1]), float(north[-1])
+        basis = "wgs84_geodesic"
+    elif {"Longitude", "Latitude"}.issubset(p.columns):
         east, north = lon_lat_to_local_offsets_ft(p["Longitude"], p["Latitude"])
         dx = float(east[-1] - east[0])
         dy = float(north[-1] - north[0])
@@ -128,11 +162,7 @@ def standard_wellpath_metrics(points: pd.DataFrame) -> dict[str, Any]:
         dx = float(p["Calc_Easting_offset_ft"].iloc[-1] - p["Calc_Easting_offset_ft"].iloc[0])
         dy = float(p["Calc_Northing_offset_ft"].iloc[-1] - p["Calc_Northing_offset_ft"].iloc[0])
         basis = "calculated_trajectory_offsets"
-    elif {"easting", "northing"}.issubset(p.columns):
-        dx = float(p["easting"].iloc[-1] - p["easting"].iloc[0])
-        dy = float(p["northing"].iloc[-1] - p["northing"].iloc[0])
-        basis = "webmerc_legacy_fallback"
-    else:
+    if dx is None or dy is None or not (math.isfinite(dx) and math.isfinite(dy)):
         return {
             "first_tvd_ft": first_tvd,
             "final_tvd_ft": final_tvd,
@@ -167,6 +197,9 @@ def _trajectory_rows(sql: str, parameters: list[Any]) -> list[dict[str, Any]]:
 def well_trajectory(data_dir: Path, api_well_number: str) -> dict[str, Any]:
     trajectory = _trajectory_dataset(data_dir, "df_azimuth.parquet")
     metrics = _trajectory_dataset(data_dir, "df_wellpath_metrics.parquet")
+    columns = dataset_columns(data_dir, "azimuth")
+    has_wgs84 = set(_WGS84_COLUMNS).issubset(columns)
+    longitude, latitude = _WGS84_COLUMNS if has_wgs84 else _SOURCE_COLUMNS
     rows = _trajectory_rows(
         f"""
         SELECT
@@ -176,8 +209,8 @@ def well_trajectory(data_dir: Path, api_well_number: str) -> dict[str, Any]:
             Azimuth AS azimuth_deg,
             easting AS easting_ft,
             northing AS northing_ft,
-            Latitude AS latitude,
-            Longitude AS longitude
+            {latitude} AS latitude,
+            {longitude} AS longitude
         FROM read_parquet('{trajectory}')
         WHERE "API Number" = ?
         ORDER BY MD
@@ -199,7 +232,10 @@ def well_trajectory(data_dir: Path, api_well_number: str) -> dict[str, Any]:
         """,
         [api_well_number],
     )
-    return {"metrics": metric_rows[0] if metric_rows else None, "rows": rows}
+    result = {"metrics": metric_rows[0] if metric_rows else None, "rows": rows}
+    if rows and not has_wgs84:
+        result["warnings"] = [_RAW_COORDINATE_NOTE]
+    return result
 
 
 _SURVEY_AXES = ["MD", "TVD", "Longitude", "Latitude"]
@@ -327,11 +363,11 @@ def _survey_check(az, points, headers, warnings):
 def well_trajectory_analysis(
     data_dir: Path,
     api_well_number: str,
-    minimum_md_spacing_ft: float = 100.0,
+    minimum_md_spacing_ft: float = DEFAULT_MD_SPACING_FT,
 ) -> dict[str, Any]:
     warnings = []
     az = _survey_input(
-        data_dir, api_well_number, "azimuth", "API Number", _AZIMUTH_DETAIL, warnings,
+        data_dir, api_well_number, "azimuth", "API Number", [*_AZIMUTH_DETAIL, *_WGS84_COLUMNS], warnings,
     )
     try:
         points = _survey_input(
@@ -350,12 +386,17 @@ def well_trajectory_analysis(
     survey_check = _survey_check(az, points, headers, warnings)
     source_rows = []
     analysis_warnings = []
+    has_wgs84 = az is not None and set(_WGS84_COLUMNS).issubset(az.columns)
     if az is not None:
-        missing = [name for name in ("Deviation Angle", "Azimuth", "easting", "northing") if name not in az]
+        missing = [name for name in ("Deviation Angle", "Azimuth") if name not in az]
         if missing:
             analysis_warnings.append(
                 f"df_azimuth.parquet lacks {', '.join(missing)}. Trajectory diagnostics are incomplete."
             )
+        if has_wgs84:
+            az = az.assign(Longitude=az["Longitude_WGS84"], Latitude=az["Latitude_WGS84"])
+        elif not az.empty:
+            analysis_warnings.append(f"{_RAW_COORDINATE_NOTE} Ground offsets and position differences are unavailable.")
         az = az.reindex(columns=_AZIMUTH_DETAIL)
         valid = az.dropna(subset=["MD", "Deviation Angle", "Azimuth"]).sort_values("MD", kind="stable")
         source_rows = to_jsonable(valid.rename(columns=_AZIMUTH_DETAIL).to_dict("records"))
@@ -379,16 +420,11 @@ def well_trajectory_analysis(
     calculated_easting = 0.0
     calculated_northing = 0.0
     calculated_tvd = 0.0
-    source_origin_easting = (
-        analyzed_rows[0].get("source_easting_ft")
-        if analyzed_rows
-        else None
-    )
-    source_origin_northing = (
-        analyzed_rows[0].get("source_northing_ft")
-        if analyzed_rows
-        else None
-    )
+    if has_wgs84 and analyzed_rows:
+        source_east, source_north = _wgs84_offsets_ft(
+            [row["longitude"] for row in analyzed_rows],
+            [row["latitude"] for row in analyzed_rows],
+        )
 
     for index, source_row in enumerate(analyzed_rows):
         dls = None
@@ -399,71 +435,18 @@ def well_trajectory_analysis(
                 - previous["measured_depth_ft"]
             )
             if delta_md > 0:
-                inclination_1 = math.radians(previous["inclination_deg"])
-                inclination_2 = math.radians(
-                    source_row["inclination_deg"]
+                dx, dy, dz, dls = _minimum_curvature_step(
+                    delta_md, previous["inclination_deg"], previous["azimuth_deg"],
+                    source_row["inclination_deg"], source_row["azimuth_deg"],
                 )
-                azimuth_1 = math.radians(previous["azimuth_deg"])
-                azimuth_2 = math.radians(source_row["azimuth_deg"])
-                cosine_dogleg = (
-                    math.cos(inclination_1) * math.cos(inclination_2)
-                    + math.sin(inclination_1)
-                    * math.sin(inclination_2)
-                    * math.cos(azimuth_2 - azimuth_1)
-                )
-                dogleg = math.acos(
-                    max(-1.0, min(1.0, cosine_dogleg))
-                )
-                ratio_factor = (
-                    1.0
-                    if abs(dogleg) < 1e-12
-                    else 2.0 / dogleg * math.tan(dogleg / 2.0)
-                )
-                calculated_northing += (
-                    delta_md
-                    / 2.0
-                    * (
-                        math.sin(inclination_1) * math.cos(azimuth_1)
-                        + math.sin(inclination_2)
-                        * math.cos(azimuth_2)
-                    )
-                    * ratio_factor
-                )
-                calculated_easting += (
-                    delta_md
-                    / 2.0
-                    * (
-                        math.sin(inclination_1) * math.sin(azimuth_1)
-                        + math.sin(inclination_2)
-                        * math.sin(azimuth_2)
-                    )
-                    * ratio_factor
-                )
-                calculated_tvd += (
-                    delta_md
-                    / 2.0
-                    * (
-                        math.cos(inclination_1)
-                        + math.cos(inclination_2)
-                    )
-                    * ratio_factor
-                )
-                dls = math.degrees(dogleg) * 100.0 / delta_md
+                calculated_easting += dx
+                calculated_northing += dy
+                calculated_tvd += dz
 
-        source_easting = source_row.get("source_easting_ft")
-        source_northing = source_row.get("source_northing_ft")
-        relative_source_easting = (
-            source_easting - source_origin_easting
-            if source_easting is not None
-            and source_origin_easting is not None
-            else None
-        )
-        relative_source_northing = (
-            source_northing - source_origin_northing
-            if source_northing is not None
-            and source_origin_northing is not None
-            else None
-        )
+        relative_source_easting = relative_source_northing = None
+        if has_wgs84 and math.isfinite(source_east[index]) and math.isfinite(source_north[index]):
+            relative_source_easting = float(source_east[index])
+            relative_source_northing = float(source_north[index])
         position_delta = (
             math.hypot(
                 calculated_easting - relative_source_easting,
@@ -512,6 +495,8 @@ def well_trajectory_analysis(
         for row in result_rows
         if row["position_delta_ft"] is not None
     ]
+    if has_wgs84 and len(position_deltas) < len(result_rows):
+        analysis_warnings.append("Missing or invalid WGS84 station coordinates limit ground offsets and position differences.")
     return {
         "minimum_md_spacing_ft": minimum_md_spacing_ft,
         "survey_check": survey_check,

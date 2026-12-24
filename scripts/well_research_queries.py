@@ -13,6 +13,8 @@ from typing import Any
 
 import pandas as pd
 
+from well_research_casing import war_casing_sql
+from well_research_config import DEFAULT_MD_SPACING_FT
 from well_research_core import dataset_columns, duckdb_df, parquet_path, parquet_sql, top_rows
 from well_research_current import field_options, well_corrections
 from well_research_trajectory import dls_analysis
@@ -382,7 +384,7 @@ def lease_activity(
 def trajectory_analysis(
     data_dir: Path,
     api_well_number: str,
-    min_step: float = 100.0,
+    min_step: float = DEFAULT_MD_SPACING_FT,
     limit: int | None = None,
 ) -> dict[str, Any]:
     from well_research_trajectory import well_trajectory_analysis
@@ -440,10 +442,13 @@ def _casing_validation(rows: list[dict[str, Any]]) -> dict[str, Any]:
     problems = []
     for index, row in enumerate(rows):
         issues = []
-        if row.get("top_depth") is None:
-            issues.append("missing_top_depth")
-        if row.get("bottom_depth") is None:
-            issues.append("missing_bottom_depth")
+        if row.get("ambiguous_depth"):
+            issues.append("ambiguous_depth_match")
+        else:
+            if row.get("top_depth") is None:
+                issues.append("missing_top_depth")
+            if row.get("bottom_depth") is None:
+                issues.append("missing_bottom_depth")
         if row.get("top_depth") is not None and row.get("bottom_depth") is not None and row["bottom_depth"] <= row["top_depth"]:
             issues.append("invalid_depth_order")
         if row.get("casing_size_source") is None:
@@ -487,7 +492,10 @@ def casing_analysis(
                    interval.CSNG_CEMENT_VOL AS cement_volume_source,
                    section.CASING_BURST_PSI AS burst_psi,
                    section.CASING_COLLPSE_PSI AS collapse_psi
-            FROM {parquet_sql(data_dir, "apd_main")} AS permit
+            FROM (
+                SELECT DISTINCT SN_APD, APD_STATUS_DT, API_WELL_NUMBER
+                FROM {parquet_sql(data_dir, "apd_main")}
+            ) AS permit
             JOIN {parquet_sql(data_dir, "apd_casing_intervals")} AS interval
               ON permit.SN_APD = interval.SN_APD_FK
             LEFT JOIN {parquet_sql(data_dir, "apd_casing_sections")} AS section
@@ -501,8 +509,8 @@ def casing_analysis(
         _require(data_dir, "war_tubular_prop")
         frame = duckdb_df(
             f"""
-            SELECT war.SN_WAR AS record_id,
-                   COALESCE(war.WAR_END_DT, war.WAR_START_DT) AS record_date,
+            SELECT summary.SN_WAR_FK AS record_id,
+                   $2 AS record_date,
                    NULL::BIGINT AS interval_number,
                    summary.CSNG_INTV_TYPE_CD AS interval_type_code,
                    NULL::VARCHAR AS interval_name,
@@ -510,25 +518,21 @@ def casing_analysis(
                    summary.CASING_SIZE AS casing_size_source,
                    summary.CASING_WEIGHT AS casing_weight_source,
                    summary.CASING_GRADE AS casing_grade,
-                   property.CSNG_SETTING_TOP_MD AS top_depth,
-                   property.CSNG_SETTING_BOTM_MD AS bottom_depth,
+                   summary.ambiguous_depth,
+                   summary.CSNG_SETTING_TOP_MD AS top_depth,
+                   summary.CSNG_SETTING_BOTM_MD AS bottom_depth,
                    NULL::DOUBLE AS bottom_tvd,
                    summary.SN_WAR_CSNG_INTV AS _cement_key,
                    summary.CSNG_CEMENT_VOL AS cement_volume_source,
                    summary.CSNG_LINER_TEST_PRSS AS burst_psi,
                    summary.CSNG_SHOE_TEST_PRSS AS collapse_psi
-            FROM {parquet_sql(data_dir, "war_main")} AS war
-            JOIN {parquet_sql(data_dir, "war_tubular")} AS summary
-              ON war.SN_WAR = summary.SN_WAR_FK
-            LEFT JOIN {parquet_sql(data_dir, "war_tubular_prop")} AS property
-              ON CAST(summary.SN_WAR_CSNG_INTV AS VARCHAR) = property.SN_WAR_CSNG_INTV_FK
-             AND summary.SN_WAR_FK = property.SN_WAR_FK
-            WHERE war.API_WELL_NUMBER = ? AND war.SN_WAR = ?
-            ORDER BY property.CSNG_SETTING_BOTM_MD NULLS LAST, summary.SN_WAR_CSNG_INTV
+            FROM ({war_casing_sql(data_dir, limit_to_reports=True)}) AS summary
+            ORDER BY bottom_depth NULLS LAST, summary.SN_WAR_CSNG_INTV,
+                     summary.CASING_WEIGHT, summary.CASING_GRADE
             """,
-            [api_well_number, record_id],
+            [[str(record_id)], selected["record_date"]],
         )
-    rows = _records(frame)
+    rows = _records(frame.astype(object))
     if units == "meters":
         for row in rows:
             for field in ("top_depth", "bottom_depth", "bottom_tvd"):
@@ -582,7 +586,10 @@ def well_casing_page(data_dir: Path, api_well_number: str, page: int, page_size:
                section.CASING_SECTION_MD AS section_md_ft,
                section.CASING_SECTION_TVD AS section_tvd_ft,
                section.CASING_PORE_PRSS_PPG AS pore_pressure_ppg
-        FROM {parquet_sql(data_dir, "apd_main")} AS permit
+        FROM (
+            SELECT DISTINCT SN_APD, API_WELL_NUMBER, APD_STATUS_DT, PERMIT_TYPE
+            FROM {parquet_sql(data_dir, "apd_main")}
+        ) AS permit
         JOIN {parquet_sql(data_dir, "apd_casing_intervals")} AS interval
           ON permit.SN_APD = interval.SN_APD_FK
         LEFT JOIN {parquet_sql(data_dir, "apd_casing_sections")} AS section

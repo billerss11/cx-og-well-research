@@ -1,10 +1,12 @@
 # Trajectory
 
-Commands: `well trajectory-analysis <api> --min-step 100`; `well dossier <api> --sections trajectory,wellpath_metrics,azimuth_dls`; `fields compare <fields...>`; `fields trajectory-comparison <field> --api <api>`; `tables rank wellpath_metrics horizontal_departure`.
+Use `well trajectory-analysis <api>` for position differences. The default minimum spacing is 10 ft of measured depth for both analysis and dossiers. If the desktop spacing changed, match it with `--min-step`, for example `--min-step 100`.
+
+Other commands include `well dossier <api> --sections trajectory,wellpath_metrics,azimuth_dls`, `fields compare <fields...>`, `fields trajectory-comparison <field> --api <api>` and `tables rank wellpath_metrics horizontal_departure`.
 
 Prefer `wellpath_metrics` for departure, TVD delta, closure azimuth, inclination, lateral length, DLS, type, and status. Calculations use MD/inclination/azimuth with minimum curvature and exclude artificial plot-only MD=0 rows.
 
-`well trajectory` returns complete source stations and metric metadata. `well trajectory-analysis` returns all spacing-selected numerical diagnostic rows, including `position_delta_ft` between source-relative and calculated horizontal positions. The calculated path starts at the first selected source station; calculated TVD is relative to that origin and must not be confused with absolute source TVD. Explicit `--sample-limit` gives a labelled preview only.
+`well trajectory` returns the source stations and metric metadata. For each selected station, `position_delta_ft` measures the horizontal gap between the published position and the calculated path. The CLI uses `pyproj` to measure ground offsets from the first station using WGS84 coordinates. Without those coordinates the gap is unavailable. Calculated TVD starts at zero at the first selected station. Keep it separate from absolute source TVD. Explicit `--sample-limit` gives a labelled preview only.
 
 `data.survey_check` uses every published station in file order, independent of spacing and preview limits. Compare Azimuth and Points station counts, mismatches and maximum differences. Endpoint deltas are survey minus borehole header, in feet. Check RKB against header TVD minus subsea TD. For applied corrections, consult `well summary` and cite the matching API and survey run.
 

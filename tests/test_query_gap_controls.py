@@ -7,16 +7,18 @@ import pytest
 
 from well_research_current import publication_audit
 from well_research_queries import field_trajectory_comparison, trajectory_analysis
-from well_research_trajectory import well_trajectory
+from well_research_trajectory import dls_analysis, standard_wellpath_metrics, well_trajectory
 from well_research_decom_queries import authority_search
 
 
 def trajectory_files(tmp_path, first_md=100):
     pd.DataFrame([
         {"API Number": "608054000500", "MD": first_md, "TVD": 50, "Deviation Angle": 0,
-         "Azimuth": 0, "easting": 1000, "northing": 2000, "Latitude": 28, "Longitude": -90},
+         "Azimuth": 0, "easting": 1000, "northing": 2000, "Latitude": 28, "Longitude": -90,
+         "Longitude_WGS84": -90.0001, "Latitude_WGS84": 28.0001},
         {"API Number": "608054000500", "MD": first_md + 100, "TVD": 150, "Deviation Angle": 0,
-         "Azimuth": 0, "easting": 1010, "northing": 2000, "Latitude": 28, "Longitude": -90},
+         "Azimuth": 0, "easting": 1011.3, "northing": 2000, "Latitude": 28, "Longitude": -90,
+         "Longitude_WGS84": -90.0000690123533, "Latitude_WGS84": 28.000099999996507},
     ]).to_parquet(tmp_path / "df_azimuth.parquet")
     pd.DataFrame([{
         "API Number": "608054000500", "calc_trajectory_type": "vertical",
@@ -29,15 +31,58 @@ def test_trajectory_diagnostics_preserve_source_gap_and_position_difference(tmp_
     trajectory_files(tmp_path)
     raw = well_trajectory(tmp_path, "608054000500")
     assert [r["measured_depth_ft"] for r in raw["rows"]] == [100, 200]
+    assert raw["rows"][0]["longitude"] == -90.0001
     result = trajectory_analysis(tmp_path, "608054000500", min_step=100)
     assert result["summary"]["source_station_count"] == 2
+    assert result["rows"][0]["longitude"] == raw["rows"][0]["longitude"]
+    assert result["summary"]["source_max_departure_ft"] == pytest.approx(10)
+    assert result["summary"]["calculated_max_departure_ft"] == 0
     assert result["rows"][-1]["position_delta_ft"] == pytest.approx(10)
     assert result["rows"][-1]["calculated_tvd_ft"] == pytest.approx(100)
     assert result["rows"][-1]["dls_deg_per_100ft"] == pytest.approx(0)
+    points = pd.read_parquet(tmp_path / "df_azimuth.parquet").rename(columns={"TVD": "Survey Point TVD"})
+    metrics = standard_wellpath_metrics(points)
+    assert metrics["coordinate_basis"] == "wgs84_geodesic"
+    assert metrics["horizontal_distance_ft"] == pytest.approx(10)
+    legacy = standard_wellpath_metrics(points.drop(columns=["Longitude_WGS84", "Latitude_WGS84"]))
+    assert legacy["coordinate_basis"] == "local_lon_lat_offsets"
+    assert legacy["horizontal_distance_ft"] == 0
     assert result["truncated"] is False
     assert trajectory_analysis(tmp_path, "608054000500", limit=1)["truncated"] is True
     with pytest.raises(ValueError):
         trajectory_analysis(tmp_path, "608054000500", min_step=0)
+
+
+@pytest.mark.parametrize("missing_columns", [True, False])
+def test_missing_wgs84_origin_preserves_calculated_path(tmp_path, missing_columns):
+    trajectory_files(tmp_path)
+    path = tmp_path / "df_azimuth.parquet"
+    az = pd.read_parquet(path)
+    if missing_columns:
+        az = az.drop(columns=["Longitude_WGS84", "Latitude_WGS84"])
+    else:
+        az.loc[0, "Latitude_WGS84"] = None
+    az.to_parquet(path)
+    result = trajectory_analysis(tmp_path, "608054000500")
+    assert all(row["position_delta_ft"] is None for row in result["rows"])
+    assert result["summary"]["source_max_departure_ft"] is None
+    assert result["summary"]["max_position_delta_ft"] is None
+    assert result["rows"][-1]["calculated_tvd_ft"] == 100
+    assert "WGS84" in " ".join(result["warnings"])
+    if missing_columns:
+        raw = well_trajectory(tmp_path, "608054000500")
+        assert raw["rows"][0]["longitude"] == result["rows"][0]["longitude"] == -90
+        assert "source datum" in " ".join(raw["warnings"])
+
+
+def test_dossier_uses_distinct_final_depth_and_excludes_plot_distance():
+    survey = pd.DataFrame({"MD": [0, 50, 50], "Deviation Angle": 0, "Azimuth": 0})
+    dls = dls_analysis(survey, min_step=10, limit=3)
+    assert dls["used_points"] == 2 and dls["calculated_final_tvd_ft"] == 50
+    with pytest.raises(ValueError, match="positive finite"):
+        dls_analysis(survey, min_step=0, limit=3)
+    points = pd.DataFrame({"Survey Point TVD": [0, 50], "easting": [0, 100], "northing": 0})
+    assert standard_wellpath_metrics(points)["coordinate_basis"] == "unavailable"
 
 
 def test_field_comparison_reports_first_released_md_without_synthetic_station(tmp_path):
