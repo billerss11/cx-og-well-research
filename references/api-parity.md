@@ -7,7 +7,7 @@ The skill bundles query code and reads data files directly: no `backend` import,
 - Discovery/evidence: `wells search|suggestions|filter-options`; `evidence search|detail`.
 - Well: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw`.
 - Bulk/comparison: `well batch`; `bulk files|war`; `production compare`.
-- Engineering: `engineering well-tests|sands|chemistry` queries the current published reports. See `engineering.md` for filters, evidence and units.
+- Engineering. Use `engineering list` for all 32 reports, `engineering describe <topic>` for filter and unit details, and `engineering <topic>` for data. See `engineering.md` for filters, evidence and units.
 - Fields: `fields list|wells|compare|trajectory-comparison|leases|lease-context`.
 - Assets/regulatory: `pipelines search|detail`; `platforms search|detail`; `approvals search|options`.
 - Decommissioning: `decommissioning search|authorities|authority|well|pipeline|platform`.
@@ -26,4 +26,16 @@ Special forms: `fields trajectory-comparison <fields...> --api <api> [--api <api
 
 For cathodic protection use `pipelines detail <segment>`; inspect `data.segment` and `data.permit_history.rows`; null means not reported.
 
-Scalar latitude/longitude fields are included in well search, summary, field-well, raw-table, and dossier results. Excluded: Vue/HTTP presentation, rendered maps, geometry, GeoJSON, bathymetry/marine layers, map-only coordinate systems, browser interactions, export buttons, and semantic/vector WAR search. Use JSON `--output` for export and `evidence search` for exact/fuzzy text.
+## Numerical selections
+
+Save the complete JSON result of `spatial wells`, `wells indicators`, or `fields development-history` with `--output`. Pass that file to another command with the global `--selection` option. A JSON array of exact API strings also works. The CLI rejects empty and incomplete selections. Indicators include the full filtered API set for up to 800 wells, even if only one page of metrics is shown.
+
+```powershell
+conda run -n cxstreamlit python $script --output wells.json spatial wells --segment 14134 --corridor-m 500 --geometry trajectory
+conda run -n cxstreamlit python $script --selection wells.json engineering logging-runs --preset
+conda run -n cxstreamlit python $script --selection wells.json wells indicators --metric monthly_oil_bbl --cutoff-month 2026-09
+```
+
+Other destinations include `well batch`, `bulk files`, `bulk war`, `production compare`, `fields trajectory-comparison`, `fields spacing`, `fields development-history`, `spatial wells`, `wells indicator-evidence` and well-based `history` queries. The file supplies only the API list. Pass any cutoff, filters, cost scenario or field again. For engineering reports, select at most 100 wells. Never silently narrow a larger population.
+
+For numerical geology, depth inspections, spatial sampling and period comparisons, see `geology.md`, `casing.md`, `trajectory.md`, `spatial.md` and `gulf.md`. Output retains scalar coordinates and numerical measurements. Rendered maps, geometry payloads, browser controls and semantic/vector WAR search remain outside this skill.

@@ -487,6 +487,43 @@ def well_production(
     return result
 
 
+def add_metric_volumes(data: dict) -> None:
+    """Add metric values beside the original measurements without changing rate denominators."""
+    fields = {
+        "oil_bbl": ("oil_m3", 0.158987294928), "gas_mcf": ("gas_m3", 28.316846592),
+        "water_bbl": ("water_m3", 0.158987294928),
+        "oil_bpd": ("oil_m3_per_day", 0.158987294928), "gas_mcfpd": ("gas_m3_per_day", 28.316846592),
+        "water_bpd": ("water_m3_per_day", 0.158987294928),
+    }
+
+    def convert(row):
+        for field, (key, factor) in fields.items():
+            if field in row:
+                row[key] = None if row[field] is None else row[field] * factor
+
+    data["units"] = {**data["units"], **{name: "m³/day" if name.endswith("_per_day") else "m³"
+                                       for name, _ in fields.values()}}
+    for item in (data, *data.get("streams", []), *data.get("series", []), data.get("display", {})):
+        for key in ("totals", "full_range_totals", "summary", "full_range_summary", "display_summary"):
+            if key in item:
+                convert(item[key])
+        for row in item.get("rows", []):
+            convert(row)
+
+
+def _display_summary(visible, trim):
+    # The desktop trims to the first and last nonzero volume. Keep incomplete
+    # endpoint observations in the source series and report this scope separately.
+    if trim:
+        first = next((i for i, row in enumerate(visible) if any(row[k] for k in _VOLUME_RATES)), None)
+        if first is None:
+            return _summary([])
+        last = next(i for i in range(len(visible) - 1, first - 1, -1)
+                    if any(visible[i][k] for k in _VOLUME_RATES))
+        visible = visible[first:last+1]
+    return _summary(visible)
+
+
 def production_comparison(
     data_dir: Path,
     apis: list[str],
@@ -496,6 +533,7 @@ def production_comparison(
     date_from: str | date | datetime | None = None,
     date_to: str | date | datetime | None = None,
     trim_inactive: bool = False,
+    series_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compare full monthly production series, optionally applying display filters."""
     api_well_numbers = _api_values(apis)
@@ -568,6 +606,7 @@ def production_comparison(
                 "product_code": (
                     dimension_value if normalized_group == "product" else None
                 ),
+                "display_summary": _display_summary(visible, trim_inactive),
                 "full_range_summary": _summary(full_rows),
                 "summary": _summary(visible),
                 "full_range_row_count": len(full_rows),
@@ -579,6 +618,15 @@ def production_comparison(
                 item["sample_limit"] = sample_limit
             series.append(item)
 
+    selected_keys = set(series_keys) if series_keys is not None else {item["series_key"] for item in series}
+    unknown = selected_keys.difference(item["series_key"] for item in series)
+    if unknown:
+        raise ValueError("Unknown comparison series: " + ", ".join(sorted(unknown)))
+    displayed = []
+    for item in series:
+        item["selected"] = item["series_key"] in selected_keys
+        if item["selected"] and item["display_summary"]["months"]:
+            displayed.append(item["display_summary"])
     counts = {"well_count": len(api_well_numbers), "series_count": len(series)}
     result = {
         "group_by": normalized_group,
@@ -590,6 +638,8 @@ def production_comparison(
         "units": PRODUCTION_UNITS,
         "full_range_totals": {**counts, **_volume_totals(full_summaries)},
         "totals": {**counts, **_volume_totals(selected_summaries)},
+        "display": {"selected_series": len(selected_keys), "nonempty_series": len(displayed),
+                    "empty_series": len(selected_keys) - len(displayed), "totals": _volume_totals(displayed)},
         "warnings": warnings,
         "series": series,
     }

@@ -369,3 +369,48 @@ def test_dashboard_section_scope_and_unique_pipeline_aggregates(
     ]
     assert len(coverage) == 8
     assert any("one row per segment_number" in warning for warning in warnings)
+
+
+def test_display_totals_use_selected_series_and_metric_values(incomplete_production):
+    from well_research_production_queries import add_metric_volumes
+
+    result = production_comparison(incomplete_production, [API], "completion", 1,
+                                   series_keys=[f"{API}:completion:A"])
+    assert result["totals"]["oil_bbl"] == 8
+    assert result["display"]["totals"]["oil_bbl"] == 19
+    assert result["display"]["selected_series"] == 1
+    assert result["display"]["nonempty_series"] == 1
+    assert sum(item["selected"] for item in result["series"]) == 1
+    add_metric_volumes(result)
+    assert result["display"]["totals"]["oil_m3"] == pytest.approx(19 * 0.158987294928)
+    assert result["display"]["totals"]["gas_m3"] is None
+    assert result["series"][0]["rows"][0]["oil_m3_per_day"] == pytest.approx(11 * 0.158987294928 / 31)
+    with pytest.raises(ValueError, match="Unknown comparison series"):
+        production_comparison(incomplete_production, [API], "completion", series_keys=["bad-key"])
+
+
+def test_display_trim_preserves_unknown_source_endpoints(incomplete_production):
+    result = production_comparison(incomplete_production, [API], "well", trim_inactive=True)
+    assert result["series"][0]["row_count"] == 2
+    assert result["series"][0]["display_summary"]["months"] == 1
+    empty = production_comparison(incomplete_production, [API], "well", date_to="2025-01-01", trim_inactive=True)
+    assert empty["display"]["empty_series"] == 1
+    assert empty["display"]["nonempty_series"] == 0
+    assert empty["totals"]["oil_bbl"] is None
+
+
+def test_batch_production_keeps_metric_settings_and_selection(incomplete_production):
+    import json
+    from cx_og_research import build_parser, run
+
+    selection = incomplete_production / "selected.json"
+    selection.write_text(json.dumps([API, API]))
+    args = build_parser().parse_args([
+        "--data-dir", str(incomplete_production), "--selection", str(selection),
+        "well", "batch", "production", "--metric", "--trim-inactive",
+    ])
+    result, status = run(args)
+    assert status == 0 and result["data"]["result_count"] == 1
+    well = result["data"]["results"][0]["data"]
+    assert well["trim_inactive"]
+    assert well["summary"]["oil_m3"] == pytest.approx(8 * 0.158987294928)

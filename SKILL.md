@@ -1,6 +1,6 @@
 ---
 name: cx-og-well-research
-description: Retrieve and interpret CX Gulf of Mexico data for wells, fields, leases, production, well tests, Sands Atlas properties, fluid chemistry, directional survey checks, regulatory evidence, infrastructure, and decommissioning. Use for exact/fuzzy discovery, evidence drill-downs, historical comparisons, statistics, and source-backed research conclusions.
+description: Research CX Gulf of Mexico wells, fields, engineering, geology, production, infrastructure, regulation and decommissioning from local data. Use for numerical reports, evidence checks, historical comparisons, survey spacing, spatial selection, seabed profiles and cross-sections. Returns text and structured data only.
 ---
 
 # CX O&G Research
@@ -15,16 +15,13 @@ $script = Join-Path $skillRoot "scripts\cx_og_research.py"
 conda run -n cxstreamlit python $script <command...>
 ```
 
-The CLI reads CX Parquet datasets and, when present, optional geodatabase
-attributes for assets. It never needs geometry or the application repository.
-The target is text-based retrieval, interpretation, and conclusions; maps,
-charts, and visual interaction are outside this skill. Global options precede the command: `--data-dir`, `--format
-json|markdown`, `--output`, `--sample-limit`. JSON is default. Use `<group> -h`
-or `<group> <action> -h` for syntax.
+Read the configured CX data directory directly. Engineering reports require its matching `app_ready` release. Some spatial queries use local geodatabases, coordinate grids and terrain rasters. Load those inputs only for the required calculations. No application installation or browser is needed.
+
+Global options precede the command. Use `--data-dir`, `--format json|markdown`, `--output`, `--sample-limit` or `--selection <file.json>`. JSON is the default. Use `<group> <action> -h` for syntax. Keep exact 12-digit APIs, including leading zeros. For carrying a complete well selection across reports, see [api-parity.md](references/api-parity.md).
 
 ## First-run data setup
 
-Run the requested query normally. If the CLI reports that the data folder is
+Run the requested query normally. A missing optional report or terrain source does not require reconfiguring the data folder. If the CLI reports that the data folder is
 not configured or unavailable:
 
 1. Ask the user: "Please provide the folder containing the CX Parquet files."
@@ -40,8 +37,12 @@ advanced override; never require the user to understand or configure it.
 
 - Discovery/evidence: `wells search|suggestions|filter-options`; `evidence search|detail`.
 - Known API: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
-- Fields/production: `fields list|wells|compare|trajectory-comparison|leases|lease-context`; `production compare`.
-- Engineering reports: `engineering well-tests|sands|chemistry`. Filter by `--api`, `--field`, or `--lease`. Use `--interval` for tests and sands, or `--analyte H2S` for chemistry. See `references/engineering.md`.
+- Fields and production. Use `fields list|wells|compare|trajectory-comparison` for well sets, `fields leases` for borehole links, and `fields lease-context` for Appendix A, active leases and fallback blocks. For selected series use `production compare` with repeated `--series-key`. See [production.md](references/production.md).
+- Engineering reports. Search by English or Chinese terms with `engineering list --query <term>`. Use `engineering describe <topic>` for published versions, columns, filters and units. Use `engineering <topic>`, `annual`, `series` or `suggestions`. Use `well pressure-control <api>` or `well logging-runs <api>` for one well. Read [engineering.md](references/engineering.md) for all 32 topics, comparisons and threshold rules.
+- Depth and geology. Use `well casing-at-depth`, `well evidence-depths`, `well geology`, `fields geology coverage|markers|flows`, `fields development-history` and `fields spacing`. See [geology.md](references/geology.md), [casing.md](references/casing.md) and [trajectory.md](references/trajectory.md).
+- Geography. Use `spatial distance|nearest|wells|tracks|terrain|point|profile|section|grid|track-seabed`. Read [spatial.md](references/spatial.md) for source availability, datum limits and input order.
+- Gulf analysis. Use `wells indicator-options|indicators|indicator-evidence` for filtered populations, distributions and source records. Use `history period|cumulative|compare|active` for dated events or snapshots. See [gulf.md](references/gulf.md) for examples and denominators.
+- Scanned documents. Use `scans list|search` by well, lease, segment, plan, company or series. See [regulatory.md](references/regulatory.md).
 - Infrastructure/regulatory: `platforms search|detail`; `pipelines search|detail`; `approvals search|options`; `flow <lease numbers...>` for reported production-flow associations.
 - Gulf-wide statistics: `dashboard [all|overview|wells|production|pipelines|platforms|applications|decommissioning]` returns numerical aggregates and definitions.
 - Bulk/global: `bulk files|war`; `casing search`; `decommissioning search|authorities|authority|well|pipeline|platform`; `tables list|describe|rank`; `doctor`.
@@ -49,13 +50,15 @@ advanced override; never require the user to understand or configure it.
 ## Rules
 
 - Treat `coverage` and `warnings` as results. Missing optional data means partial coverage; empty searches are valid.
-- Check `data.corrections` in `well summary` or `well dossier` for applied changes. Cite original and effective values, the reason, and supporting records. A null result means correction history is unavailable.
+- Check `data.corrections` in `well summary` or `well dossier` for applied changes. Cite original and effective values, the reason, and supporting records. A manual instruction provides no independent corroboration. A null result means correction history is unavailable.
 - For survey agreement or a depth discrepancy, use `well trajectory-analysis` and inspect `data.survey_check`. Report the endpoint differences and datum limitations. See `references/trajectory.md`.
 - Use `well timeline` for chronology, then `well timeline-detail <api> <event-id>` for the exact source record, narrative, and linked sections behind any event. Do not stop at the timeline label when the user asks what happened.
 - Confirm fuzzy matches with exact identifiers. Preserve IDs, dates, units, counts, ordering, and source/link confidence.
 - Separate APD planned from WAR actual casing; production completion names from EOR IDs; current/terminated owners from inferred buyers/sellers.
-- Return document metadata from Parquet. Do not discover or return local document paths.
-- Preserve scalar latitude/longitude fields in query results. Exclude rendered maps, geometry, GeoJSON, bathymetry, shelf layers, and map-only coordinate systems.
+- Return scan and attachment metadata only. Identify scans by series and document ID together. Keep local PDF paths private.
+- Report numerical measurements, scalar WGS84 longitude and latitude, datums, coverage and source IDs. Distinguish the original reported coordinates from the converted WGS84 position. Return JSON, Markdown or prose. Never render a map or visualization or return GeoJSON or raw geometry.
+- Treat spacing and seabed crossings as screening estimates. Shared well sections can give zero separation. Pipeline crossings locate a route horizontally. They cannot establish pipeline elevation, contact or clearance.
+- Keep filed equipment ratings, planned tests and WAR test pressures separate. For high-angle logging, use in-interval stations and report survey coverage. For reused intervals, check the completion date, Atlas edition and match status.
 - Detailed production, wellbore, and trajectory queries return full records by default. Ownership uses `--page` and `--page-size` with per-lease totals; continue pages when the question requires complete history. Pipeline submittals use `--history-page` and `--history-page-size`.
 - `--sample-limit` bounds dossiers and previews. Explicit sampling of production comparison, trajectory analysis, or asset detail is a preview, not complete evidence. Read truncation/count metadata; never infer a trend or absence from a preview. Use `--output <result.json>` for large results and summarize the relevant evidence.
 - Production streams are keyed jointly by completion, interval, and product. Their rates use validated reported producing days; whole-well/comparison rates use calendar days. Preserve `rate_basis` and `rate_status`, and distinguish requested-period totals from full-history totals. See `references/production.md`.
@@ -65,7 +68,7 @@ advanced override; never require the user to understand or configure it.
 
 ## References
 
-Load only what applies:
+Load the reference for the question.
 
 - `references/api-parity.md`: command coverage, special forms, exclusions.
 - `references/regulatory.md`: applications, evidence, documents, approvals.

@@ -90,3 +90,40 @@ def test_dossier_and_global_search_preserve_report_rows(reports):
     assert well["record_count"] == 5
     assert well["max_depth_ft"] == 1000
     assert sum(row["ambiguous_depth"] for row in well["sample"]) == 2
+
+
+def test_war_depth_keeps_both_boundary_rows_and_test_pressure_names(reports):
+    from cx_og_research import build_parser, run
+
+    args = build_parser().parse_args([
+        "--data-dir", str(reports), "well", "casing-at-depth", API,
+        "--source", "war", "--units", "meters", "--md", "152.4",
+    ])
+    result, status = run(args)
+    assert status == 0
+    data = result["data"]
+    assert data["active_count"] == 2 and len(data["excluded"]) == 3
+    assert data["survey_status"] == "missing_survey"
+    row = data["active_rows"][0]
+    assert row["liner_test_pressure_psi"] == 1000 and row["shoe_test_pressure_psi"] == 800
+    assert "burst_psi" not in row and "collapse_psi" not in row
+
+
+def test_casing_tvd_uses_desktop_survey_stations_and_snaps_metric_endpoint(reports, write_parquet):
+    from cx_og_research import build_parser, run
+
+    write_parquet(reports, DATASETS["azimuth"], [
+        {"API Number": API, "MD": 0.0, "TVD": 0.0, "easting": 1.0, "northing": 1.0},
+        {"API Number": API, "MD": 1.0, "TVD": 0.5, "easting": None, "northing": 2.0},
+        {"API Number": API, "MD": 2.0, "TVD": 1.7, "easting": 3.0, "northing": 3.0},
+    ])
+    command = ["--data-dir", str(reports), "well", "casing-at-depth", API, "--source", "apd"]
+    result, status = run(build_parser().parse_args([*command, "--md", "1"]))
+    assert status == 0
+    assert result["data"]["tvd"] == pytest.approx(0.85)
+    result, status = run(build_parser().parse_args([
+        *command, "--units", "meters", "--tvd", str(1.7 * 0.3048),
+    ]))
+    assert status == 0
+    assert result["data"]["survey_status"] == "station"
+    assert result["data"]["md"] == pytest.approx(2 * 0.3048)

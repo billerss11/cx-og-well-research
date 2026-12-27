@@ -16,4 +16,7 @@ For engineering/regulatory questions inspect `segment` and `permit_history.rows`
 
 Report `maop_psi` as the permit's maximum allowable operating pressure in psi. The permit may store it as text. A blank value means unreported. Preserve a reported zero. If several approvals share the latest date, the desktop and CLI show the first source row. Check `permit_history.rows` for the other entries.
 
-Preserve exact complex/structure/segment IDs. Keep complex-level approvals separate from structure matches. If source and latest-permit statuses differ, report both with provenance. Missing enrichment means partial coverage. Keep asset queries attribute-only; exclude geometry, rendered maps, and map-only coordinate fields.
+Preserve exact complex/structure/segment IDs. Keep complex-level approvals separate from structure matches. If source and latest-permit statuses differ, report both with provenance. Missing enrichment means partial coverage. Use the asset commands for attributes and `spatial nearest|wells|profile|section` for numerical spatial relationships. Exclude rendered maps and geometry payloads.
+
+
+When a current published pipeline inventory is available, `pipelines search` returns GIS length totals in feet and miles over every matching segment, independent of pagination. Check `summary.source`. Keep GIS attribute lengths separate from permit lengths and the geodesic length calculated by `spatial distance --segment <number>`.

@@ -20,6 +20,7 @@ from well_research_casing import (
 )
 from well_research_config import DATASET_CATALOG, DATASETS, DEFAULT_MD_SPACING_FT
 from well_research_core import (
+    ResearchDataError,
     columns_sql,
     dataset_columns,
     date_range,
@@ -32,6 +33,7 @@ from well_research_core import (
     to_jsonable,
     top_rows,
 )
+from well_research_msl import coordinate_columns, nearby_platform_sql, platform_distance_sql
 from well_research_decom import build_decom_research
 from well_research_dossier import build_dossier as build_legacy_dossier
 from well_research_evidence import build_field_audit
@@ -152,10 +154,6 @@ BHP_RECORD_ID_SQL = """
         COALESCE(CAST(REGION_CODE AS VARCHAR), '')
     ))
 """
-
-
-class ResearchDataError(RuntimeError):
-    """Raised when a required local data source cannot be queried."""
 
 
 def _require(data_dir: Path, key: str) -> Path:
@@ -332,6 +330,9 @@ def _match_snippet(
 
 
 def _well_projection(data_dir: Path, where_sql: str = "") -> str:
+    lat, lon = coordinate_columns(data_dir, "boreholes")
+    platform_lat, _ = coordinate_columns(data_dir, "structures")
+    join = "FALSE" if "NULL::DOUBLE" in (lat, platform_lat) else nearby_platform_sql("b", "s")
     return f"""
         WITH platform_links AS (
             SELECT
@@ -358,15 +359,7 @@ def _well_projection(data_dir: Path, where_sql: str = "") -> str:
                 ) AS platform_search
             FROM {parquet_sql(data_dir, "boreholes")} AS b
             JOIN {parquet_sql(data_dir, "structures")} AS s
-              ON UPPER(TRIM(b.SURF_AREA_CODE)) = UPPER(TRIM(s.AREA_CODE))
-             AND REGEXP_REPLACE(UPPER(TRIM(b.SURF_BLOCK_NUMBER)), '\\s+', '', 'g')
-                 = REGEXP_REPLACE(UPPER(TRIM(s.BLOCK_NUMBER)), '\\s+', '', 'g')
-             AND POWER(b.SURF_LATITUDE - s.LATITUDE, 2)
-                 + POWER(
-                    (b.SURF_LONGITUDE - s.LONGITUDE)
-                    * COS(RADIANS(b.SURF_LATITUDE)),
-                    2
-                 ) <= POWER(0.05 / 69.0, 2)
+              ON {join}
             GROUP BY b.API_WELL_NUMBER
         )
         SELECT
@@ -383,8 +376,10 @@ def _well_projection(data_dir: Path, where_sql: str = "") -> str:
             platforms.platform_search AS "_platform_search",
             b.BOREHOLE_STAT_CD AS "Status",
             b.WATER_DEPTH AS "Water depth (ft)",
-            b.SURF_LATITUDE AS "Surface latitude",
-            b.SURF_LONGITUDE AS "Surface longitude",
+            strftime(try_cast(b.WELL_SPUD_DATE AS DATE), '%Y-%m-%d') AS "Spud date",
+            strftime(try_cast(b.TOTAL_DEPTH_DATE AS DATE), '%Y-%m-%d') AS "Total depth date",
+            {lat} AS "Surface latitude",
+            {lon} AS "Surface longitude",
             b.WELL_NAME AS "_base_well_name",
             b.WELL_NAME_SUFFIX AS "_well_name_suffix",
             b.FIELD AS "_field_name",
@@ -423,7 +418,7 @@ def _paged_wells(
         f"""
         SELECT *, COUNT(*) OVER() AS _total_count
         FROM ({projection}) AS wells
-        ORDER BY {sort} {direction} NULLS LAST
+        ORDER BY {sort} {direction} NULLS LAST, "API well number" ASC
         LIMIT ? OFFSET ?
         """,
         [*parameters, page_size, (page - 1) * page_size],
@@ -1237,7 +1232,10 @@ def search_approvals(
                     {
                         "approval_event_id": item.get("approval_event_id"),
                         "asset_type": item.get("asset_type"),
-                        "asset_identifier": item.get("asset_identifier"),
+                        "asset_identifier": None if (
+                            item.get("asset_type") == "unresolved"
+                            and item.get("asset_identifier") == item.get("approval_group_id")
+                        ) else item.get("asset_identifier"),
                         "link_method": item.get("link_method"),
                         "source_row_number": item.get("source_row_number"),
                         "matches_filter": (
@@ -3374,35 +3372,52 @@ def search_pipelines(
     page: int = 1,
     page_size: int = 50,
 ) -> dict[str, Any]:
-    source_rows, warnings = _gdb_property_rows(
-        data_dir, "Pipelines", "Pipelines"
-    )
-    if source_rows is None:
-        result = _search_pipelines_parquet(
-            data_dir,
-            status=status,
-            product=product,
-            company=company,
-            query=query,
-            page=page,
-            page_size=page_size,
+    # The verified publication includes exactly the GIS segments used by the desktop.
+    inventory = "pipelines/segments.parquet"
+    normalized_rows = None
+    warnings = []
+    if (data_dir / "app_ready" / "current.json").is_file():
+        from well_research_sources import Sources
+        sources = Sources(data_dir)
+        try:
+            path = sources.artifact(inventory)
+            normalized_rows = [json.loads(row["payload"]) for row in sources._rows(
+                "SELECT payload FROM read_parquet(?)", [str(path)]
+            )]
+        except (ResearchDataError, duckdb.Error, KeyError, ValueError) as error:
+            warnings.append(f"Pipeline inventory unavailable, trying local attributes. {error}")
+    if normalized_rows is None:
+        inventory = "Pipelines.gdb"
+        source_rows, messages = _gdb_property_rows(
+            data_dir, "Pipelines", "Pipelines"
         )
-        result["warnings"] = warnings
-        return result
+        warnings.extend(messages)
+        if source_rows is None:
+            result = _search_pipelines_parquet(
+                data_dir,
+                status=status,
+                product=product,
+                company=company,
+                query=query,
+                page=page,
+                page_size=page_size,
+            )
+            result["warnings"] = warnings
+            return result
 
-    normalized_rows = [
-        {
-            "segment_number": row.get("SEGMENT_NUM"),
-            "segment_length_ft": row.get("SEG_LENGTH"),
-            "status_code": row.get("STATUS_CODE"),
-            "size_code": row.get("PPL_SIZE_CODE"),
-            "row_number": row.get("ROW_NUMBER"),
-            "product_code": row.get("PROD_CODE"),
-            "approval_code": row.get("APRV_CODE"),
-            "company": row.get("SDE_COMPANY_DESG"),
-        }
-        for row in source_rows
-    ]
+        normalized_rows = [
+            {
+                "segment_number": row.get("SEGMENT_NUM"),
+                "segment_length_ft": row.get("SEG_LENGTH"),
+                "status_code": row.get("STATUS_CODE"),
+                "size_code": row.get("PPL_SIZE_CODE"),
+                "row_number": row.get("ROW_NUMBER"),
+                "product_code": row.get("PROD_CODE"),
+                "approval_code": row.get("APRV_CODE"),
+                "company": row.get("SDE_COMPANY_DESG"),
+            }
+            for row in source_rows
+        ]
 
     def equals(value: Any, expected: str | None) -> bool:
         return not expected or str(value or "").strip().casefold() == expected.strip().casefold()
@@ -3423,11 +3438,20 @@ def search_pipelines(
             continue
         filtered.append(row)
 
+    def length(rows):
+        return sum(int(row.get("segment_length_ft") or 0) for row in rows)
+
+    matched_ft, total_ft = length(filtered), length(normalized_rows)
     offset = (page - 1) * page_size
     return {
         "rows": filtered[offset : offset + page_size],
         "page": page,
         "page_size": page_size,
+        "summary": {
+            "source": inventory, "matched_segments": len(filtered), "total_segments": len(normalized_rows),
+            "matched_length_ft": matched_ft, "total_length_ft": total_ft,
+            "matched_miles": round(matched_ft / 5280, 1), "total_miles": round(total_ft / 5280, 1),
+        },
         "total_count": len(filtered),
         "warnings": warnings,
     }
@@ -4053,7 +4077,8 @@ def well_relationships(
         ]
 
     platform_rows: list[dict[str, Any]] = []
-    if parquet_path(data_dir, "structures").is_file():
+    locations = [coordinate_columns(data_dir, key, warnings=warnings)[0] for key in ("boreholes", "structures")]
+    if "NULL::DOUBLE" not in locations:
         platforms = duckdb_df(
             f"""
             SELECT DISTINCT
@@ -4064,37 +4089,20 @@ def well_relationships(
                 structure.BUS_ASC_NAME AS operator_name,
                 structure.LEASE_NUMBER AS lease_number,
                 structure.REMOVAL_DATE AS removal_date,
-                structure.WATER_DEPTH AS water_depth_ft
+                structure.WATER_DEPTH AS water_depth_ft,
+                structure.LATITUDE_WGS84 AS latitude,
+                structure.LONGITUDE_WGS84 AS longitude,
+                round(({platform_distance_sql("borehole", "structure")}), 4) AS distance_miles
             FROM {parquet_sql(data_dir, "boreholes")} AS borehole
             JOIN {parquet_sql(data_dir, "structures")} AS structure
-              ON UPPER(TRIM(borehole.SURF_AREA_CODE))
-                    = UPPER(TRIM(structure.AREA_CODE))
-             AND REGEXP_REPLACE(
-                    UPPER(TRIM(borehole.SURF_BLOCK_NUMBER)),
-                    '\\s+',
-                    '',
-                    'g'
-                 ) = REGEXP_REPLACE(
-                    UPPER(TRIM(structure.BLOCK_NUMBER)),
-                    '\\s+',
-                    '',
-                    'g'
-                 )
-             AND POWER(borehole.SURF_LATITUDE - structure.LATITUDE, 2)
-                 + POWER(
-                    (borehole.SURF_LONGITUDE - structure.LONGITUDE)
-                    * COS(RADIANS(borehole.SURF_LATITUDE)),
-                    2
-                 ) <= POWER(0.05 / 69.0, 2)
+              ON {nearby_platform_sql("borehole", "structure")}
             WHERE borehole.API_WELL_NUMBER = ?
-            ORDER BY structure_name, structure_number
+            ORDER BY distance_miles, structure_name, structure_number
             LIMIT ?
             """,
             [api_well_number, sample_limit],
         )
         platform_rows = _records(platforms)
-    else:
-        warnings.append(f"Missing optional dataset: {DATASETS['structures']}")
 
     field = (
         {"code": well.get("field_code"), "name": well.get("field_name")}
@@ -4147,6 +4155,16 @@ def _raw_counts(data_dir: Path, api_well_number: str) -> dict[str, int | None]:
     return counts
 
 
+def correction_detail(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep the manual decision separate from independent supporting records."""
+    references = item["evidence"]
+    reason = item["reason"]
+    if f"Direct instruction: {reason}" in references:
+        reason = "Manual correction"
+    return {"id": item["id"], "reason": reason,
+            "evidence": [ref for ref in references if not ref.startswith("Direct instruction: ")]}
+
+
 def well_corrections(data_dir: Path, api: str, header: dict[str, Any]) -> dict[str, Any]:
     """Only expose applied changes for this API and the published data release."""
     try:
@@ -4165,7 +4183,7 @@ def well_corrections(data_dir: Path, api: str, header: dict[str, Any]) -> dict[s
             for item in task["corrections"]:
                 if item["outcome"] != "applied" or item["key"]["API_WELL_NUMBER"] != api:
                     continue
-                record = {key: item[key] for key in ("id", "dataset", "reason", "evidence")}
+                record = {**correction_detail(item), "dataset": item["dataset"]}
                 record.update(published_at=published, source=".etl_state.json")
                 if name == "trajectory":
                     record["run"] = item["key"]["run"]

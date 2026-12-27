@@ -443,6 +443,8 @@ def authority_detail(data_dir: Path, authority_type: str, authority_number: str)
         }
         for row in inventory_rows
     ]
+    for block in inventory:
+        block["obligation_count"] = sum(block["obligations"].values())
     total_rows = _records(
         duckdb_df(
             f"""

@@ -7,6 +7,7 @@ published data files.  It must never import the application backend.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from well_research_config import DEFAULT_MD_SPACING_FT
 from well_research_core import dataset_columns, duckdb_df, parquet_path, parquet_sql, top_rows
 from well_research_current import field_options, well_corrections
 from well_research_trajectory import dls_analysis
+from well_research_msl import coordinate_columns, nearby_platform_sql
 
 
 FILTER_OPTION_FIELDS = {
@@ -158,6 +160,8 @@ def well_filter_options(
     _require(data_dir, "boreholes")
     if field == "platform":
         _require(data_dir, "structures")
+        if any(coordinate_columns(data_dir, key)[0] == "NULL::DOUBLE" for key in ("boreholes", "structures")):
+            return []
         frame = duckdb_df(
             f"""
             SELECT DISTINCT COALESCE(
@@ -166,14 +170,7 @@ def well_filter_options(
             ) AS value
             FROM {parquet_sql(data_dir, "boreholes")} AS borehole
             JOIN {parquet_sql(data_dir, "structures")} AS structure
-              ON UPPER(TRIM(borehole.SURF_AREA_CODE)) = UPPER(TRIM(structure.AREA_CODE))
-             AND REGEXP_REPLACE(UPPER(TRIM(borehole.SURF_BLOCK_NUMBER)), '\\s+', '', 'g')
-                 = REGEXP_REPLACE(UPPER(TRIM(structure.BLOCK_NUMBER)), '\\s+', '', 'g')
-             AND POWER(borehole.SURF_LATITUDE - structure.LATITUDE, 2)
-                 + POWER(
-                    (borehole.SURF_LONGITUDE - structure.LONGITUDE)
-                    * COS(RADIANS(borehole.SURF_LATITUDE)), 2
-                 ) <= POWER(0.05 / 69.0, 2)
+              ON {nearby_platform_sql("borehole", "structure")}
             WHERE COALESCE(
                 NULLIF(TRIM(structure.STRUCTURE_NAME), ''),
                 NULLIF(TRIM(structure.STRUCTURE_NUMBER), '')
@@ -204,9 +201,52 @@ def well_filter_options(
     return [value for _rank, _normalized, value in ranked[:limit]]
 
 
+def describe_depths(
+    *,
+    water_depth_ft: float | None,
+    rkb_elevation_ft: float | None,
+    measured_depth_ft: float | None,
+    tvd_ft: float | None,
+    reference: str | None = None,
+) -> dict:
+    """Only a separately documented RKB reference can verify its datum.
+
+    A zero first station, a TD subsea value or a numerical difference between
+    TVD and TD subsea does not establish a common reference with the DEM.
+    """
+    reference = (reference or "").strip() or None
+
+    def measurement(value, unit, positive, datum):
+        value = float(value) if value is not None and math.isfinite(value) else None
+        return {
+            "value": value,
+            "unit": unit,
+            "positive": positive,
+            "reference": datum,
+            "meters": value * 0.3048 if unit == "ft" and value is not None else value,
+        }
+
+    return {
+        "vertical_reference_verified": reference is not None,
+        "measurements": {
+            "water_depth": measurement(water_depth_ft, "ft", "down", "reported_water_surface"),
+            "rkb_elevation": measurement(rkb_elevation_ft, "ft", "up", reference),
+            "measured_depth": measurement(measured_depth_ft, "ft", "along_hole", "drilling_datum"),
+            "tvd": measurement(tvd_ft, "ft", "down", "drilling_datum"),
+            "seabed_elevation": measurement(None, "m", "up", None),
+            "terrain_water_depth": measurement(None, "m", "down", None),
+        },
+    }
+
+
 def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
     _require(data_dir, "boreholes", "war_main")
     columns = dataset_columns(data_dir, "boreholes")
+    warnings = []
+    lat, lon = coordinate_columns(data_dir, "boreholes", warnings=warnings)
+    bottom_lat, bottom_lon = coordinate_columns(data_dir, "boreholes", bottom=True, warnings=warnings)
+    alias = """NULLIF(TRIM("OPERATOR FIELD"), '')""" if "OPERATOR FIELD" in columns else "NULL"
+    region = "REGION_CODE" if "REGION_CODE" in columns else "NULL"
     rows = _records(
         duckdb_df(
             f"""
@@ -238,10 +278,14 @@ def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
                 WELL_BORE_TVD AS tvd_ft,
                 {"RKB_ELEVATION" if "RKB_ELEVATION" in columns else "NULL"} AS rkb_elevation_ft,
                 {"WELL_TD_SS" if "WELL_TD_SS" in columns else "NULL"} AS subsea_td_ft,
-                SURF_LATITUDE AS surface_latitude,
-                SURF_LONGITUDE AS surface_longitude,
-                BOTM_LATITUDE AS bottom_latitude,
-                BOTM_LONGITUDE AS bottom_longitude
+                {region} AS region_code,
+                {alias} AS field_alias,
+                SURF_LATITUDE AS reported_surface_latitude,
+                SURF_LONGITUDE AS reported_surface_longitude,
+                BOTM_LATITUDE AS reported_bottom_latitude,
+                BOTM_LONGITUDE AS reported_bottom_longitude,
+                {lat} AS surface_latitude, {lon} AS surface_longitude,
+                {bottom_lat} AS bottom_latitude, {bottom_lon} AS bottom_longitude
             FROM {parquet_sql(data_dir, "boreholes")} AS borehole
             LEFT JOIN war_dates USING (API_WELL_NUMBER)
             WHERE borehole.API_WELL_NUMBER = ?
@@ -271,20 +315,26 @@ def well_summary(data_dir: Path, api_well_number: str) -> dict[str, Any] | None:
                 TOTAL_DEPTH_DATE AS total_depth_date
             FROM {parquet_sql(data_dir, "boreholes")}
             WHERE API_WELL_NUMBER <> ?
+              AND {region} IS NOT DISTINCT FROM ?
+              AND SURF_LATITUDE BETWEEN -90 AND 90 AND SURF_LONGITUDE BETWEEN -180 AND 180
               AND SURF_LATITUDE = ?
               AND SURF_LONGITUDE = ?
             ORDER BY API_WELL_NUMBER
             """,
-            [api_well_number, row["surface_latitude"], row["surface_longitude"]],
+            [api_well_number, row["region_code"], row["reported_surface_latitude"], row["reported_surface_longitude"]],
         )
     )
     row["same_surface_location_wells"] = same_surface
+    row["depths"] = describe_depths(water_depth_ft=row["water_depth_ft"], rkb_elevation_ft=row["rkb_elevation_ft"],
+                                    measured_depth_ft=row["total_md_ft"], tvd_ft=row["tvd_ft"])
     row.update(well_corrections(data_dir, api_well_number, {
         "RKB_ELEVATION": row["rkb_elevation_ft"], "WELL_TD_SS": row["subsea_td_ft"],
         "WELL_BORE_TVD": row["tvd_ft"], "BH_TOTAL_MD": row["total_md_ft"],
         "WATER_DEPTH": row["water_depth_ft"], "WELL_SPUD_DATE": row["spud_date"],
         "TOTAL_DEPTH_DATE": row["total_depth_date"],
     }))
+    if warnings:
+        row.setdefault("warnings", []).extend(warnings)
     return row
 
 
@@ -524,8 +574,8 @@ def casing_analysis(
                    NULL::DOUBLE AS bottom_tvd,
                    summary.SN_WAR_CSNG_INTV AS _cement_key,
                    summary.CSNG_CEMENT_VOL AS cement_volume_source,
-                   summary.CSNG_LINER_TEST_PRSS AS burst_psi,
-                   summary.CSNG_SHOE_TEST_PRSS AS collapse_psi
+                   summary.CSNG_LINER_TEST_PRSS AS liner_test_pressure_psi,
+                   summary.CSNG_SHOE_TEST_PRSS AS shoe_test_pressure_psi
             FROM ({war_casing_sql(data_dir, limit_to_reports=True)}) AS summary
             ORDER BY bottom_depth NULLS LAST, summary.SN_WAR_CSNG_INTV,
                      summary.CASING_WEIGHT, summary.CASING_GRADE
@@ -705,6 +755,8 @@ def well_war_record(data_dir: Path, api_well_number: str, report_id: str) -> dic
         if str(row["report_id"]) == str(report_id):
             return row
     return None
+
+
 def field_well_selection(data_dir: Path, requested_fields: list[str]) -> dict[str, Any]:
     from well_research_current import _resolve_fields
 
@@ -712,6 +764,8 @@ def field_well_selection(data_dir: Path, requested_fields: list[str]) -> dict[st
     resolved, missing = _resolve_fields(data_dir, requested_fields)
     if not resolved:
         return {"fields": [], "missing_fields": missing, "totals": {}, "wells": []}
+    warnings = []
+    lat, lon = coordinate_columns(data_dir, "boreholes", warnings=warnings)
     placeholders = ", ".join("?" for _ in resolved)
     wells = duckdb_df(
         f"""
@@ -729,8 +783,9 @@ def field_well_selection(data_dir: Path, requested_fields: list[str]) -> dict[st
                borehole.WELL_TYPE_CODE AS well_type,
                borehole.BOREHOLE_STAT_CD AS status,
                borehole.WATER_DEPTH AS water_depth_ft,
-               borehole.SURF_LATITUDE AS surface_latitude,
-               borehole.SURF_LONGITUDE AS surface_longitude,
+               {lat} AS surface_latitude, {lon} AS surface_longitude,
+               borehole.SURF_LATITUDE AS reported_surface_latitude,
+               borehole.SURF_LONGITUDE AS reported_surface_longitude,
                COALESCE(trajectory.trajectory_station_count, 0) AS trajectory_station_count
         FROM {parquet_sql(data_dir, "boreholes")} AS borehole
         LEFT JOIN trajectory_counts AS trajectory
@@ -743,6 +798,7 @@ def field_well_selection(data_dir: Path, requested_fields: list[str]) -> dict[st
     options = [row for row in field_options(data_dir) if str(row["field_code"]).casefold() in {value.casefold() for value in resolved}]
     return {
         "fields": options,
+        "warnings": warnings,
         "missing_fields": missing,
         "totals": {
             "recorded_well_count": int(len(wells)),
@@ -764,6 +820,17 @@ def field_trajectory_comparison(
     resolved, missing = _resolve_fields(data_dir, requested_fields)
     if not resolved or not api_well_numbers:
         return {"fields": [], "missing_fields": missing, "totals": {}, "wells": [], "structures": []}
+    warnings = []
+    lat, lon = coordinate_columns(data_dir, "boreholes", warnings=warnings)
+    station_lat, station_lon = coordinate_columns(data_dir, "azimuth", warnings=warnings)
+    structure_lat, structure_lon = coordinate_columns(data_dir, "structures", warnings=warnings)
+    columns = set(dataset_columns(data_dir, "azimuth"))
+    axes = []
+    for axis in ("easting", "northing"):
+        available = [name for name in (f"webmerc_{axis}_ft", axis) if name in columns]
+        if available:
+            axes.append(f"isfinite(coalesce({', '.join(available)}))")
+    plottable = " AND ".join(["isfinite(survey.TVD)", *axes]) if len(axes) == 2 else "NULL"
     field_marks = ", ".join("?" for _ in resolved)
     api_marks = ", ".join("?" for _ in api_well_numbers)
     parameters = [*[value.upper() for value in resolved], *api_well_numbers]
@@ -779,8 +846,9 @@ def field_trajectory_comparison(
                    BOREHOLE_STAT_CD AS status,
                    WATER_DEPTH AS water_depth_ft,
                    WELL_BP_ST_KICKOFF_MD AS kickoff_md_ft,
-                   SURF_LATITUDE AS surface_latitude,
-                   SURF_LONGITUDE AS surface_longitude,
+                   {lat} AS surface_latitude, {lon} AS surface_longitude,
+                   SURF_LATITUDE AS reported_surface_latitude,
+                   SURF_LONGITUDE AS reported_surface_longitude,
                    NULLIF(TRIM(WELL_NAME_SUFFIX), '') AS well_name_suffix
             FROM {parquet_sql(data_dir, "boreholes")}
             WHERE UPPER(TRIM(FIELD)) IN ({field_marks})
@@ -803,8 +871,9 @@ def field_trajectory_comparison(
                    survey.TVD AS tvd_ft,
                    survey."Deviation Angle" AS inclination_deg,
                    survey.Azimuth AS azimuth_deg,
-                   survey.Latitude AS latitude,
-                   survey.Longitude AS longitude
+                   {station_lat} AS latitude, {station_lon} AS longitude,
+                   {plottable} AS eligible_station,
+                   survey.Latitude AS reported_latitude, survey.Longitude AS reported_longitude
             FROM {parquet_sql(data_dir, "azimuth")} AS survey
             JOIN selected ON survey."API Number" = selected.API_WELL_NUMBER
             ORDER BY api_well_number, measured_depth_ft NULLS LAST
@@ -820,6 +889,14 @@ def field_trajectory_comparison(
         stations = by_well.get(str(well["api_well_number"]), [])
         first_md = stations[0]["measured_depth_ft"] if stations else None
         well["first_source_md_ft"] = first_md
+        kickoff = well["kickoff_md_ft"]
+        well["kickoff_context"] = None
+        if all(v is not None and math.isfinite(v) for v in (first_md, kickoff)):
+            difference = first_md - kickoff
+            well["kickoff_context"] = {
+                "relation": "before" if difference < 0 else "after" if difference > 0 else "at",
+                "difference_ft": abs(difference),
+            }
         well["trajectory_coverage"] = (
             "no_stations" if not stations else "from_datum" if first_md == 0 else "starts_after_datum"
         )
@@ -839,8 +916,8 @@ def field_trajectory_comparison(
                    REMOVAL_DATE AS removal_date,
                    MANNED_24_HR_FL AS manned_24_hour_flag,
                    WATER_DEPTH AS water_depth_ft,
-                   LATITUDE AS latitude,
-                   LONGITUDE AS longitude
+                   {structure_lat} AS latitude, {structure_lon} AS longitude,
+                   LATITUDE AS reported_latitude, LONGITUDE AS reported_longitude
             FROM {parquet_sql(data_dir, "structures")}
             WHERE UPPER(TRIM(FIELD_NAME_CODE)) IN ({structure_marks})
             ORDER BY field_code, structure_name, structure_number
@@ -848,16 +925,20 @@ def field_trajectory_comparison(
             [value.upper() for value in resolved],
         )
     )
+    plotted = sum(bool(r["eligible_station"]) for r in trajectory) if len(axes) == 2 else None
     options = [row for row in field_options(data_dir) if str(row["field_code"]).casefold() in {value.casefold() for value in resolved}]
     return {
         "fields": options,
+        "warnings": warnings,
         "missing_fields": missing,
         "totals": {
             "recorded_well_count": len(wells),
             "trajectory_well_count": sum(bool(well["trajectory"]) for well in wells),
             "missing_trajectory_count": sum(not bool(well["trajectory"]) for well in wells),
             "source_station_count": len(trajectory),
-            "plotted_point_count": sum(len(well["trajectory"]) for well in wells),
+            "plotted_point_count": plotted,
+            "omitted_station_count": len(trajectory) - plotted if plotted is not None else None,
+            "starts_after_datum_count": sum(w["trajectory_coverage"] == "starts_after_datum" for w in wells),
             "structure_count": len(structures),
         },
         "wells": wells,

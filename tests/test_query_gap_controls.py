@@ -38,6 +38,8 @@ def test_trajectory_diagnostics_preserve_source_gap_and_position_difference(tmp_
     assert result["summary"]["source_max_departure_ft"] == pytest.approx(10)
     assert result["summary"]["calculated_max_departure_ft"] == 0
     assert result["rows"][-1]["position_delta_ft"] == pytest.approx(10)
+    assert result["rows"][-1]["source_departure_ft"] == pytest.approx(10)
+    assert result["rows"][-1]["calculated_departure_ft"] == 0
     assert result["rows"][-1]["calculated_tvd_ft"] == pytest.approx(100)
     assert result["rows"][-1]["dls_deg_per_100ft"] == pytest.approx(0)
     points = pd.read_parquet(tmp_path / "df_azimuth.parquet").rename(columns={"TVD": "Survey Point TVD"})
@@ -66,6 +68,7 @@ def test_missing_wgs84_origin_preserves_calculated_path(tmp_path, missing_column
     result = trajectory_analysis(tmp_path, "608054000500")
     assert all(row["position_delta_ft"] is None for row in result["rows"])
     assert result["summary"]["source_max_departure_ft"] is None
+    assert all(row["source_departure_ft"] is None for row in result["rows"])
     assert result["summary"]["max_position_delta_ft"] is None
     assert result["rows"][-1]["calculated_tvd_ft"] == 100
     assert "WGS84" in " ".join(result["warnings"])
@@ -104,8 +107,28 @@ def test_field_comparison_reports_first_released_md_without_synthetic_station(tm
     assert well["first_source_md_ft"] == 100
     assert well["trajectory_coverage"] == "starts_after_datum"
     assert well["kickoff_md_ft"] == 75
+    assert well["kickoff_context"] == {"relation": "after", "difference_ft": 25}
+    assert well["surface_longitude"] is None and well["reported_surface_longitude"] == -90
+    assert result["warnings"]
     assert [r["measured_depth_ft"] for r in well["trajectory"]] == [100, 200]
     assert result["totals"]["source_station_count"] == 2
+
+    from well_research_msl import COORDINATE_VERSION
+    for name in ("df_boreholes", "df_azimuth"):
+        path = tmp_path / (name + ".parquet")
+        table = pd.read_parquet(path)
+        if name == "df_boreholes":
+            table["SURF_LONGITUDE_WGS84"], table["SURF_LATITUDE_WGS84"] = -90.0001, 28.0001
+        else:
+            table.loc[0, "easting"] = None
+        table.attrs["coordinate_version"] = COORDINATE_VERSION
+        table.to_parquet(path)
+    checked = field_trajectory_comparison(tmp_path, ["MC001"], ["608054000500"])
+    assert checked["totals"]["plotted_point_count"] == 1
+    assert checked["totals"]["omitted_station_count"] == 1
+    well = checked["wells"][0]
+    assert well["surface_longitude"] == well["trajectory"][0]["longitude"] == -90.0001
+    assert well["trajectory"][0]["reported_longitude"] == -90
 
 
 def test_publication_audit_detects_replaced_file(tmp_path):

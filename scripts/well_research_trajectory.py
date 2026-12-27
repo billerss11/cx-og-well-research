@@ -447,6 +447,8 @@ def well_trajectory_analysis(
         if has_wgs84 and math.isfinite(source_east[index]) and math.isfinite(source_north[index]):
             relative_source_easting = float(source_east[index])
             relative_source_northing = float(source_north[index])
+        source_departure = (math.hypot(relative_source_easting, relative_source_northing)
+                            if relative_source_easting is not None else None)
         position_delta = (
             math.hypot(
                 calculated_easting - relative_source_easting,
@@ -466,25 +468,13 @@ def well_trajectory_analysis(
                 "calculated_northing_ft": calculated_northing,
                 "dls_deg_per_100ft": dls,
                 "position_delta_ft": position_delta,
+                "source_departure_ft": source_departure,
+                "calculated_departure_ft": math.hypot(calculated_easting, calculated_northing),
             }
         )
 
-    source_departures = [
-        math.hypot(
-            row["source_relative_easting_ft"],
-            row["source_relative_northing_ft"],
-        )
-        for row in result_rows
-        if row["source_relative_easting_ft"] is not None
-        and row["source_relative_northing_ft"] is not None
-    ]
-    calculated_departures = [
-        math.hypot(
-            row["calculated_easting_ft"],
-            row["calculated_northing_ft"],
-        )
-        for row in result_rows
-    ]
+    source_departures = [r["source_departure_ft"] for r in result_rows if r["source_departure_ft"] is not None]
+    calculated_departures = [r["calculated_departure_ft"] for r in result_rows]
     dls_values = [
         row["dls_deg_per_100ft"]
         for row in result_rows

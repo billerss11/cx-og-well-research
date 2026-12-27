@@ -17,3 +17,11 @@ Units: oil/water bbl, gas Mcf, daily oil/water bbl/day, daily gas Mcf/day. Rates
 Describe these as reported OGOR-A volumes. A volume ranking alone does not establish ordinary marketed/sold production or operating performance; review product codes and unusual well/operation context before that interpretation. Preserve undecoded codes rather than inventing meanings.
 
 For large full histories use `--output <result.json>` before the command. Explicit `--sample-limit` on a comparison gives the earliest bounded preview, with truncation metadata; it does not limit the complete selected-period totals.
+
+## Selected series and units
+
+`production compare` returns all grouped series. With `--series-key`, pass a `series_key` from a previous result with the same grouping. Repeat the flag to select more than one series. Read `display.selected_series`, `nonempty_series`, `empty_series` and `display.totals`. The default includes all series. Unknown keys produce an error.
+
+Each `display_summary` uses the full requested date window before sampling. With `--trim-inactive`, it starts and ends at nonzero oil, gas or water. The evidence rows retain incomplete observations. The display can therefore show a different total from `totals`, which uses complete whole-well months. For example, one completion may report oil in a month when another omits it.
+
+Both production commands accept `--metric` to include m³ and m³/day alongside the original measurements. Conversion uses 0.158987294928 m³/bbl and 28.316846592 m³/Mcf at the source reporting conditions.

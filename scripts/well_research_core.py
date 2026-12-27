@@ -20,6 +20,10 @@ from well_research_config import (
 )
 
 
+class ResearchDataError(RuntimeError):
+    """Raised when a required local data source cannot be queried."""
+
+
 def norm_api(value: Any) -> str:
     if value is None or pd.isna(value):
         return ""
@@ -264,8 +268,9 @@ def top_rows(df: pd.DataFrame, columns: list[str] | None, limit: int) -> list[di
     if df.empty:
         return []
     use_cols = [c for c in (columns or list(df.columns)) if c in df.columns]
-    rows = df[use_cols].head(limit).where(pd.notna(df[use_cols].head(limit)), None)
-    return rows.to_dict(orient="records")
+    # Numeric dtypes turn None back into NaN, which bypasses missing-depth checks.
+    rows = df[use_cols].head(limit).astype(object)
+    return rows.where(rows.notna(), None).to_dict(orient="records")
 
 
 def date_range(df: pd.DataFrame, column: str) -> dict[str, str] | None:

@@ -13,3 +13,19 @@ For timeline research, run `well timeline <api>` first and pass the chosen `even
 - Incident presets are broad. Say “evidence” until individual WAR text confirms the event.
 - Preserve raw status, product, and enforcement codes unless a source-backed definition is available. A code label should not be guessed from its letter or nearby records.
 - Use `--page-size` for pages; `--sample-limit` for dossier samples.
+
+
+## Scanned documents
+
+`scans list` checks the local catalogues. `scans search` takes one of `--well`, `--lease`, `--plan`, `--segment`, `--company` or `--series`. Use `--query` to narrow by number, file label, description or reference. A complete label such as `scans search --query DIRSURV_129890.pdf` selects its series automatically. Page with `--page` and `--page-size`.
+
+```text
+scans search --well 177190106102
+scans search --plan S-8072
+scans search --segment 14134
+scans search --series DIRSURV --query 80752
+```
+
+Cite series and document ID together. An unresolved approval can have a null asset identifier. Never cite its internal group ID as an asset number. Read `date_basis` before describing a test date, receipt, filing or archive entry. WELL, WPT and DIRSURV can use published Parquet data. Other catalogues use the local scan inventories under `unzipped/ScannedDocsRawData`. Missing catalogues give partial coverage. Catalogue entries do not establish that a PDF is available.
+
+`well documents` and `well data-coverage` include separate public scan counts. They leave the original attachment totals and seven-category coverage unchanged. Use `engineering scans` for reported vs. matched API and lease status.

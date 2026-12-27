@@ -17,3 +17,31 @@ The strict numerical screen requires agreement between the two station sequences
 Classification: horizontal if max inclination ≥80°; vertical if MD-weighted average inclination ≤3°; otherwise directional.
 
 Report API, requested alias/resolved column, value, units, station count, type, and metric status. Preserve scalar latitude/longitude values. Exclude geometry, GeoJSON, rendered map layers, and map-only coordinate systems.
+
+## Wellbore evidence depths
+
+Run `well evidence-depths <api>` with the exact 12-digit API. The command reads the published Azimuth survey and uses minimum curvature to calculate positions at 20 ft MD intervals, the final station, and each in-range evidence depth. `evidence_ties` links geological marker tops, bottomhole pressure test MDs, perforation endpoints, and open-hole logging interval endpoints to `rows` by `measured_depth_ft`.
+
+Interpolation begins at the first published survey station. `outside_survey` identifies evidence beyond the surveyed MD range, and `survey_unavailable` identifies evidence without a calculable position. First-station source TVD sets the vertical reference when available, otherwise TVD is relative to that station. East and north offsets are in feet from the first station. Inclination and azimuth are estimates reconstructed from the resampled positions. Use `well trajectory` for the published station angles.
+
+
+## Well spacing
+
+```text
+fields spacing 608174059704 --api 608174088202 --strict
+fields spacing 608174059704 --field MC807 --md 26743.4
+```
+
+Use the first API as the reference. Repeat `--api` for neighbors or use `--field` for an entire field. With both, the field checks membership and the explicit APIs determine the set. The limit is 800 distinct APIs including the reference. With `--md`, rank the nearest surveyed position on each neighbor at that reference MD in feet. Without it, search the full surveyed length of each pair.
+
+Read `surveys` and `excluded`. The calculation uses straight segments between ordered WGS84 survey stations in a tangent plane centered on the first reference station. Nominal depth below mean sea level equals TVD minus rig elevation. Report both MDs, 3D and horizontal separation, wellhead distance and the datum screen for each well.
+
+The strict screen requires header and path consistency, MD and TVD endpoint differences within 0.5 ft, and agreement between final Points TVD and the header. The estimated screen allows a TVD difference up to 10 ft while retaining the 0.5 ft MD limit and the other header and path checks. Use `--strict` to exclude estimates. A shared parent section can give zero separation. Survey uncertainty and tubular dimensions are outside this calculation.
+
+## Departure, survey start and position
+
+Each `well trajectory-analysis` station reports source and calculated horizontal departure from the first analyzed station in feet. `position_delta_ft` measures the horizontal distance between the two positions. A missing coordinate can leave the source departure and distance unknown.
+
+In `fields trajectory-comparison`, `kickoff_context` compares the first released MD with kickoff. Read the before, at or after relation with the absolute difference in feet. `source_station_count` includes all returned stations. `plotted_point_count` and `omitted_station_count` check usable TVD and both horizontal coordinates. Lack of the source columns leaves those counts unknown.
+
+Well summaries and field queries distinguish original `reported_*` coordinates from verified WGS84 latitude and longitude. `well relationships` uses the desktop's same-area and block check plus a spherical distance of at most 0.05 statute miles between WGS84 positions. Proximity alone cannot confirm a physical connection. For nearest assets without the block restriction, use `spatial nearest`.
