@@ -286,5 +286,8 @@ class Geology:
                     data["intervals"] = _rows(con, """
                         FROM hydrocarbon_comparison ORDER BY ihl_top_md_ft,source_table,source_row,eor_id,eor_interval_id
                     """)
-                    data["logs"] = _rows(con, "FROM hydrocarbon_logs ORDER BY run_date,war_id,run_id")
+                    data["logs"] = _rows(con, """
+                        FROM hydrocarbon_logs
+                        ORDER BY run_date,war_id,run_id,source_table,source_row,eor_id,eor_interval_id
+                    """)
         return data

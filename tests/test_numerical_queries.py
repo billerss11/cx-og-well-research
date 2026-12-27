@@ -148,6 +148,9 @@ def test_unresolved_approval_does_not_report_group_as_asset(tmp_path, write_parq
          "approval_group_id": "group", "approval_event_id": "event", "source_row_number": 7},
     ])
     data = execute(tmp_path, ["approvals", "search", "--asset-type", "unresolved"])["data"]
-    assert data["matching_asset_count"] == 1
+    assert data["total_count"] == 1
+    assert data["matching_asset_count"] == 0
+    assert data["rows"][0]["asset_count"] == 0
     assert data["rows"][0]["assets"][0]["asset_identifier"] is None
+    assert execute(tmp_path, ["approvals", "search", "--asset-identifier", "group"])["data"]["total_count"] == 0
     assert data["rows"][0]["approval_group_id"] == "group"

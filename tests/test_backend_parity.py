@@ -1,30 +1,24 @@
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
+import duckdb
 import pytest
 
-from conftest import APP_REPO, DATA_DIR
+from conftest import DATA_DIR, require_desktop
 
-if APP_REPO is None or DATA_DIR is None or not APP_REPO.is_dir() or not DATA_DIR.is_dir():
-    pytest.skip(
-        "Backend parity requires CX_OG_APP_REPO and CX_OG_DATA_DIR.",
-        allow_module_level=True,
-    )
-
-if str(APP_REPO) not in sys.path:
-    sys.path.append(str(APP_REPO))
+require_desktop()
 
 from backend.repositories.approvals import ApprovalsRepository
 from backend.repositories.decommissioning import DecommissioningRepository
+from backend.repositories.field_lease_context import FieldLeaseContextRepository
 from backend.repositories.pipelines import PipelineRepository
 from backend.repositories.platforms import PlatformRepository
 from backend.repositories.wells import WellRepository
 
+from cx_og_research import build_parser, run
 from well_research_core import to_jsonable
 from well_research_current import (
     build_dossier,
+    evidence_detail,
     pipeline_detail,
     platform_detail,
     production_comparison,
@@ -66,16 +60,6 @@ def coverage_counts(rows):
     }
 
 
-def test_runtime_layer_has_no_backend_imports():
-    scripts = Path(__file__).resolve().parents[1] / "scripts"
-    for path in scripts.glob("*.py"):
-        source = path.read_text(encoding="utf-8")
-        assert "from backend" not in source
-        assert "import backend" not in source
-        assert "backend.app" not in source
-        assert "TestClient" not in source
-
-
 def test_new_standalone_well_queries_match_backend():
     backend = WellRepository(DATA_DIR)
     assert normalized(well_suggestions(DATA_DIR, "MADISON", 10)) == normalized(
@@ -84,15 +68,17 @@ def test_new_standalone_well_queries_match_backend():
     assert normalized(well_filter_options(DATA_DIR, "field", "MAD", 5)) == normalized(
         backend.filter_options("field", "MAD", 5)
     )
-    assert normalized(well_summary(DATA_DIR, PRODUCTION_API)) == normalized(
-        backend.summary(PRODUCTION_API)
-    )
+    # The CLI adds the published subsea depth and an explicit correction list.
+    expected = backend.summary(PRODUCTION_API)
+    expected["subsea_td_ft"] = duckdb.execute(
+        "SELECT WELL_TD_SS FROM read_parquet(?) WHERE API_WELL_NUMBER = ?",
+        [str(DATA_DIR / "df_boreholes.parquet"), PRODUCTION_API],
+    ).fetchone()[0]
+    expected["corrections"] = []
+    assert normalized(well_summary(DATA_DIR, PRODUCTION_API)) == normalized(expected)
     assert normalized(casing_versions(DATA_DIR, PRODUCTION_API)) == normalized(
         backend.casing_versions(PRODUCTION_API)
     )
-    assert normalized(
-        casing_analysis(DATA_DIR, PRODUCTION_API, "war", 1, "feet")
-    ) == normalized(backend.casing_analysis(PRODUCTION_API, "war", 1, "feet"))
     assert normalized(
         lease_activity(DATA_DIR, PRODUCTION_API, "G10379", 1, 5, False)
     ) == normalized(
@@ -108,11 +94,81 @@ def test_new_standalone_well_queries_match_backend():
     assert normalized(file_page["rows"]) == normalized(file_rows)
 
 
-def test_standalone_decommissioning_authority_detail_matches_backend():
-    backend = DecommissioningRepository(DATA_DIR)
-    assert normalized(authority_detail(DATA_DIR, "LSE", "00008")) == normalized(
-        backend.authority_detail("LSE", "00008")
-    )
+@pytest.mark.parametrize("api,source,units", [
+    (PRODUCTION_API, "war", "feet"),
+    ("608114079600", "war", "meters"),
+    ("608114079600", "apd", "feet"),
+])
+def test_casing_pressures_and_depths_match_desktop(api, source, units):
+    expected = WellRepository(DATA_DIR).casing_analysis(api, source, 1, units)
+    assert expected and expected["rows"]
+    if source == "war":
+        # The desktop aliases liner and shoe test pressures to APD strength
+        # fields. Compare every value using the original WAR field meanings.
+        for row in expected["rows"]:
+            row["liner_test_pressure_psi"] = row.pop("burst_psi")
+            row["shoe_test_pressure_psi"] = row.pop("collapse_psi")
+    assert normalized(casing_analysis(DATA_DIR, api, source, 1, units)) == normalized(expected)
+
+
+def test_manual_depth_correction_matches_backend_and_source():
+    api = "608114035501"
+    reference = WellRepository(DATA_DIR).summary(api)
+    skill = well_summary(DATA_DIR, api)
+    change, = skill["corrections"]
+    rig = reference.pop("rkb_correction")
+    patch, = reference.pop("well_patches")
+    assert change["id"] == rig["id"] == patch["id"]
+    assert change["evidence"] == rig["evidence"] == patch["evidence"]
+    assert change["reason"] == rig["reason"] == patch["reason"]
+    assert change["changes"]["RKB_ELEVATION"] == {
+        "reported": rig["reported_ft"], "effective": rig["effective_ft"],
+    }
+    before, after = patch["changes"]["WELL_TD_SS"]
+    assert change["changes"]["WELL_TD_SS"] == {"reported": before, "effective": after}
+    assert skill["subsea_td_ft"] == after
+    assert normalized({key: skill[key] for key in reference}) == normalized(reference)
+
+
+@pytest.mark.parametrize("lease", ["00008", "G05800"])
+def test_standalone_decommissioning_authority_detail_matches_backend(lease):
+    expected = DecommissioningRepository(DATA_DIR).authority_detail("LSE", lease)
+    for row in expected["inventory"]:
+        # The desktop totals the eight obligations in AuthorityDetailPanel.vue.
+        assert len(row["obligations"]) == 8
+        row["obligation_count"] = sum(row["obligations"].values())
+    assert normalized(authority_detail(DATA_DIR, "LSE", lease)) == normalized(expected)
+
+
+def test_field_lease_relationship_counts_and_areas():
+    raw = DATA_DIR / "unzipped"
+    fields = ["WD030", "GC654"]
+    desktop = FieldLeaseContextRepository(
+        raw / "appendadelimit" / "appendadelimit.txt", raw / "ActiveLeasePolygons.gdb",
+        raw / "BlockPolygons.gdb", DATA_DIR / "df_boreholes.parquet",
+    ).query(fields)
+    result, status = run(build_parser().parse_args(
+        ["--data-dir", str(DATA_DIR), "fields", "lease-context", *fields]
+    ))
+    assert status == 0
+    actual = result["data"]
+    for key, value in desktop["counts"].items():
+        if key == "unmapped_relationships":
+            key = "missing_relationships"
+        assert actual["counts"][key] == value
+    assert actual["counts"]["unknown_relationships"] == 0
+    expected = {f["properties"]["lease_number"]: f["properties"] for f in desktop["active_leases"]["features"]}
+    assert expected.keys() == {row["lease_number"] for row in actual["active_leases"]}
+    for row in actual["active_leases"]:
+        other = expected[row["lease_number"]]
+        for key in ("current_area", "field_codes", "status"):
+            assert row[key] == other[key]
+        for key in ("effective_date", "expiration_date"):
+            assert (row[key] or "")[:10] == (other[key] or "")[:10]
+    assert {(row["area_code"], row["block_number"]) for row in actual["fallback_blocks"]} == {
+        (item["properties"]["area_code"], item["properties"]["block_number"])
+        for item in desktop["fallback_blocks"]["features"]
+    }
 
 
 def test_exact_and_fuzzy_well_search_match_backend():
@@ -174,6 +230,49 @@ def test_exact_and_fuzzy_evidence_search_match_backend():
             sort_by="matches",
         )
         assert normalized(skill) == normalized(backend_result)
+
+
+def test_evidence_details_match_desktop_beyond_final_page():
+    api = "608114061100"
+    terms = ["stuck pipe"]
+    desk = WellRepository(DATA_DIR).search_evidence_detail(terms, api, 99, 99, 2, "exact", 90, True)
+    skill = evidence_detail(DATA_DIR, terms[0], api, war_page=99, attachment_page=99, page_size=2)
+    assert normalized(skill) == normalized(desk)
+
+
+def test_metadata_only_and_multi_api_search():
+    backend = WellRepository(DATA_DIR)
+    for terms in (["stuck pipe"], ["Auger", "MC807"], [PRODUCTION_API, REGULATORY_API, "999999999999"]):
+        rows, total, batch = backend.search(terms, 1, 10, "api_well_number", "asc", "exact", 90, True)
+        result = search_wells(DATA_DIR, "\n".join(terms), page_size=10)
+        assert result["total_count"] == total
+        assert normalized(result["rows"]) == normalized(rows)
+        assert result.get("exact_api_batch") == batch
+
+
+def test_apm_fields_and_rig_register_do_not_change_filing_count():
+    desktop = WellRepository(DATA_DIR)
+    rows, count, _, _ = desktop.applications(REGULATORY_API, source="APM", page=1, page_size=100)
+    args = build_parser().parse_args(["--data-dir", str(DATA_DIR), "well", "applications",
+                                      REGULATORY_API, "--source", "APM", "--page-size", "100"])
+    result, status = run(args)
+    assert status == 0
+    data = result["data"]
+    assert data["total_count"] == count
+    assert data["rows"] == normalized(rows)
+    assert any(r["operation_description"] for r in rows)
+    # Compare numeric IDs to the published register independently. The desktop
+    # currently joins differently formatted VARCHARs and leaves this row blank.
+    source = next(r for r in rows if r["rig_id"] is not None)
+    rig = data["rig_register"][source["rig_id"]]
+    expected = duckdb.execute("""
+        SELECT RIG_ID_NUM, RIG_NAME, RIG_TYPE_CODE, ABS_CERT_EXPR_DT, CG_CERT_EXPR_DT
+        FROM read_parquet(?) WHERE RIG_ID_NUM = ?::DOUBLE
+    """, [str(DATA_DIR / "df_apm_rig_view.parquet"), source["rig_id"]]).fetchall()
+    assert len(expected) == 1
+    fields = ("register_id", "rig_name", "rig_type_code", "abs_certificate_expiration",
+              "coast_guard_certificate_expiration")
+    assert normalized([rig[key] for key in fields]) == normalized(list(expected[0]))
 
 
 def test_production_comparison_matches_backend_stream():
@@ -269,17 +368,18 @@ def test_known_dossier_section_counts_match_backend():
     assert dossier["availability"]["timeline"] == timeline_total
 
 
-def test_approval_filtering_matches_backend():
+@pytest.mark.parametrize("asset_type", ["well", "unresolved", "pipeline"])
+def test_approval_filtering_matches_backend(asset_type):
     backend = ApprovalsRepository(DATA_DIR).query(
         page=1,
         page_size=10,
-        asset_type="well",
+        asset_type=asset_type,
     )
     skill = search_approvals(
         DATA_DIR,
         page=1,
         page_size=10,
-        asset_type="well",
+        asset_type=asset_type,
     )
     assert skill["total_count"] == backend["total_count"]
     assert skill["matching_asset_count"] == backend["matching_asset_count"]

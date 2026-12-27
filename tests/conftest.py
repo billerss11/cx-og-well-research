@@ -33,3 +33,29 @@ def write_fixture(data_dir: Path, filename: str, rows: list[dict]) -> None:
 @pytest.fixture
 def write_parquet():
     return write_fixture
+
+
+def require_desktop():
+    """Only opt-in parity tests may import a separate desktop checkout."""
+    if APP_REPO is None:
+        pytest.skip("Set CX_OG_APP_REPO to run live backend comparisons.", allow_module_level=True)
+    if not (APP_REPO / "backend").is_dir() or not DATA_DIR.is_dir():
+        raise pytest.UsageError("Check the configured CX desktop checkout and data directory")
+    if str(APP_REPO) not in sys.path:
+        sys.path.append(str(APP_REPO))
+
+
+@pytest.fixture(scope="session")
+def desktop():
+    require_desktop()
+    from backend.app import create_app
+    from backend.config import Settings
+    from fastapi.testclient import TestClient
+
+    settings = Settings.from_project(APP_REPO)
+    assert settings.data_directory.resolve() == DATA_DIR.resolve(), "Compare the same release on both sides."
+    client = TestClient(create_app(settings))
+    try:
+        yield client
+    finally:
+        client.close()

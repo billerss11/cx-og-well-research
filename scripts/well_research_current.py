@@ -254,79 +254,50 @@ def provenance(
     }
 
 
-def _exact_api_values(query: str) -> list[str]:
-    if not query.isdigit() or len(query) not in {11, 12}:
-        return []
-    values = [query]
-    padded = query.zfill(12)
-    if padded != query:
-        values.append(padded)
-    return values
+def _search_terms(query: str) -> list[str]:
+    unique = {}
+    for part in re.split(r"[,\r\n]+", query):
+        term = part.strip()
+        if term:
+            unique.setdefault(term.casefold(), term)
+    if len(unique) > 30:
+        raise ValueError("Enter no more than 30 search terms")
+    return list(unique.values())
 
 
-def _fuzzy_score(term: str, text: str, partial: bool) -> float:
-    if partial and len(text) >= len(term):
-        return float(fuzz.partial_ratio(term.casefold(), text.casefold()))
-    return float(fuzz.ratio(term.casefold(), text.casefold()))
+def _fuzzy_score(term: str, text: str, partial: bool, threshold: int) -> float:
+    if partial and term in text:
+        return 100.0
+    scorer = fuzz.partial_ratio if partial and len(text) >= len(term) else fuzz.ratio
+    return scorer(term, text, score_cutoff=threshold)
 
 
-def _fuzzy_fragments(terms: list[str]) -> list[str]:
-    fragments: list[str] = []
+def _evidence_pattern(terms: list[str]) -> str:
+    alternatives = "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True))
+    return rf"(?i)(^|[^0-9A-Za-z_])(?:{alternatives})([^0-9A-Za-z_]|$)"
+
+
+def _match_snippet(text: str, terms: list[str], *, exact: bool) -> str:
+    context, max_windows = (80, 2) if exact else (180, 3)
+    matches = []
     for term in terms:
-        normalized = term.strip().casefold()
-        if not normalized:
-            continue
-        size = 3 if len(normalized) >= 5 else 2
-        candidates = (
-            [normalized]
-            if len(normalized) <= size
-            else [normalized[index : index + size] for index in range(len(normalized) - size + 1)]
-        )
-        for fragment in candidates:
-            if fragment not in fragments:
-                fragments.append(fragment)
-            if len(fragments) >= 80:
-                return fragments
-    return fragments
-
-
-def _match_snippet(
-    text: str | None,
-    terms: list[str],
-    context: int = 180,
-    max_windows: int = 3,
-) -> str | None:
-    if not text:
-        return None
-    lowered = text.casefold()
-    matches: list[tuple[int, int]] = []
-    for term in terms:
-        needle = term.strip().casefold()
-        if not needle:
-            continue
-        start = 0
-        while True:
-            position = lowered.find(needle, start)
-            if position < 0:
-                break
-            matches.append((position, position + len(needle)))
-            start = position + len(needle)
+        pattern = _evidence_pattern([term]) if exact else "(?i)" + re.escape(term)
+        for match in re.finditer(pattern, text):
+            index = match.start() + (len(match.group(1)) if exact else 0)
+            matches.append((index, index + len(term)))
     if not matches:
-        return text[: context * 2]
-    windows: list[list[int]] = []
-    for match_start, match_end in sorted(matches):
-        start = max(0, match_start - context)
-        end = min(len(text), match_end + context)
+        return text[:420 if exact else 360]
+    windows = []
+    for start, end in sorted(matches):
+        start = max(0, start - context)
+        end = min(len(text), end + context)
         if windows and start <= windows[-1][1]:
             windows[-1][1] = max(windows[-1][1], end)
         else:
             windows.append([start, end])
-    snippets = []
-    for start, end in windows[:max_windows]:
-        prefix = "…" if start else ""
-        suffix = "…" if end < len(text) else ""
-        snippets.append(prefix + text[start:end].strip() + suffix)
-    return " ".join(snippets)
+    snippet = " ".join(("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
+                       for start, end in windows[:max_windows])
+    return snippet[:420] if exact else snippet
 
 
 def _well_projection(data_dir: Path, where_sql: str = "") -> str:
@@ -467,150 +438,44 @@ def search_wells(
     partial: bool = True,
     filters: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
-    for key in ("boreholes", "structures", "war_main", "war_text", "attachments"):
+    for key in ("boreholes", "structures"):
         _require(data_dir, key)
-    normalized = query.strip()
-    filter_conditions, filter_parameters = _structured_filter_conditions(filters)
-    valid_api_condition = "b.API_WELL_NUMBER IS NOT NULL AND TRIM(b.API_WELL_NUMBER) <> ''"
-    exact_api = _exact_api_values(normalized)
-    if not normalized:
-        return _paged_wells(
-            data_dir,
-            _where([valid_api_condition, *filter_conditions]),
-            filter_parameters,
-            page=page,
-            page_size=page_size,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-        )
+    terms = _search_terms(query)
+    filters_sql, args = _structured_filter_conditions(filters)
+    checks = ["b.API_WELL_NUMBER IS NOT NULL AND TRIM(b.API_WELL_NUMBER) <> ''"]
+    exact_api = terms if all(t.isdigit() and len(t) == 12 for t in terms) else []
     if exact_api:
-        placeholders = ", ".join("?" for _ in exact_api)
-        return _paged_wells(
-            data_dir,
-            _where([f"TRIM(b.API_WELL_NUMBER) IN ({placeholders})", *filter_conditions]),
-            [*exact_api, *filter_parameters],
-            page=page,
-            page_size=page_size,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-            exact_api=exact_api,
-        )
-
-    terms = [term.strip() for term in normalized.split(",") if term.strip()][:10]
-    if match_mode == "fuzzy":
-        candidate = duckdb_df(_well_projection(data_dir))
-        searchable = [
-            "API well number",
-            "Well name",
-            "Operator",
-            "_base_well_name",
-            "_well_name_suffix",
-            "_field_name",
-            "_operator_field_name",
-            "_bottom_field_code",
-            "_lease_number",
-            "_area_code",
-            "_block_number",
-            "Status",
-            "_platform_search",
+        checks.append("TRIM(b.API_WELL_NUMBER) IN (SELECT unnest(?::VARCHAR[]))")
+        args = [exact_api, *args]
+    elif terms and match_mode == "fuzzy":
+        fields = [
+            "API well number", "Well name", "Operator", "_base_well_name", "_well_name_suffix",
+            "_field_name", "_operator_field_name", "_bottom_field_code", "_lease_number",
+            "_area_code", "_block_number", "Status", "_platform_search",
         ]
-        candidate_searchable = [
-            *searchable,
-            "_surface_lease_number",
-            "_surface_area_code",
-            "_surface_block_number",
-            "_bottom_lease_number",
-            "_bottom_area_code",
-            "_bottom_block_number",
+        # A fuzzy match need not share three consecutive characters with any query term.
+        folded = [t.casefold() for t in terms]
+        candidates = duckdb_df(_well_projection(data_dir))
+        matches = []
+        for row in candidates[fields].itertuples(index=False, name=None):
+            if any(_fuzzy_score(term, str(value).casefold(), partial, threshold) >= threshold
+                   for value in row if value is not None and pd.notna(value) and value != ""
+                   for term in folded):
+                matches.append(row[0])
+        checks.append("b.API_WELL_NUMBER IN (SELECT unnest(?::VARCHAR[]))")
+        args = [matches, *args]
+    elif terms:
+        fields = [
+            "b.API_WELL_NUMBER", "CONCAT_WS(' ', b.WELL_NAME, b.WELL_NAME_SUFFIX)", "b.COMPANY_NAME",
+            "b.FIELD", 'b."OPERATOR FIELD"', "b.BOTM_FLD_NAME_CD", "b.LEASE", "b.AREA", "b.BLOCK",
+            "b.SURF_LEASE_NUMBER", "b.SURF_AREA_CODE", "b.SURF_BLOCK_NUMBER",
+            "b.BOTM_LEASE_NUMBER", "b.BOTM_AREA_CODE", "b.BOTM_BLOCK_NUMBER", "platforms.platform_search",
         ]
-        candidate_fragments = _fuzzy_fragments(terms)
-        matched_apis: set[str] = set()
-        for _, row in candidate.iterrows():
-            values = [
-                str(row[column])
-                for column in searchable
-                if column in row and pd.notna(row[column]) and str(row[column]).strip()
-            ]
-            candidate_text = " ".join(
-                str(row[column])
-                for column in candidate_searchable
-                if column in row and pd.notna(row[column]) and str(row[column]).strip()
-            ).casefold()
-            if not any(fragment in candidate_text for fragment in candidate_fragments):
-                continue
-            if values and max(
-                _fuzzy_score(term, value, partial)
-                for term in terms
-                for value in values
-            ) >= threshold:
-                matched_apis.add(str(row["API well number"]))
-        evidence = search_evidence(
-            data_dir,
-            normalized,
-            page=1,
-            page_size=100000,
-            match_mode="fuzzy",
-            threshold=threshold,
-            partial=partial,
-        )
-        matched_apis.update(str(row["api_well_number"]) for row in evidence["rows"])
-        if not matched_apis:
-            return {"rows": [], "page": page, "page_size": page_size, "total_count": 0}
-        values = sorted(matched_apis)
-        placeholders = ", ".join("?" for _ in values)
-        return _paged_wells(
-            data_dir,
-            _where([f"TRIM(b.API_WELL_NUMBER) IN ({placeholders})", *filter_conditions]),
-            [*values, *filter_parameters],
-            page=page,
-            page_size=page_size,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-        )
-
-    metadata = "LOWER(CONCAT_WS(' ', b.API_WELL_NUMBER, b.WELL_NAME, b.WELL_NAME_SUFFIX, b.COMPANY_NAME, b.FIELD, b.\"OPERATOR FIELD\", b.BOTM_FLD_NAME_CD, b.LEASE, b.AREA, b.BLOCK, b.SURF_LEASE_NUMBER, b.SURF_AREA_CODE, b.SURF_BLOCK_NUMBER, b.BOTM_LEASE_NUMBER, b.BOTM_AREA_CODE, b.BOTM_BLOCK_NUMBER, platforms.platform_search))"
-    conditions: list[str] = []
-    parameters: list[Any] = []
-    for term in terms:
-        conditions.append(f"STRPOS({metadata}, LOWER(?)) > 0")
-        parameters.append(term)
-    war_conditions = " OR ".join(
-        "STRPOS(LOWER(COALESCE(remarks.TEXT_REMARK, '')), LOWER(?)) > 0"
-        for _ in terms
-    )
-    attachment_conditions = " OR ".join(
-        "STRPOS(LOWER(COALESCE(attachment.ATT_NAME, '')), LOWER(?)) > 0"
-        for _ in terms
-    )
-    parameters.extend(terms)
-    parameters.extend(terms)
-    conditions.extend(
-        [
-            "b.API_WELL_NUMBER IN ("
-            f"SELECT DISTINCT main.API_WELL_NUMBER FROM {parquet_sql(data_dir, 'war_text')} remarks "
-            f"JOIN {parquet_sql(data_dir, 'war_main')} main USING (SN_WAR) "
-            f"WHERE {war_conditions})",
-            "b.API_WELL_NUMBER IN ("
-            f"SELECT DISTINCT attachment.API_WELL_NUMBER FROM {parquet_sql(data_dir, 'attachments')} attachment "
-            f"WHERE {attachment_conditions})",
-        ]
-    )
-    where = _where(
-        [
-            valid_api_condition,
-            f"({' OR '.join(conditions)})",
-            *filter_conditions,
-        ]
-    )
-    return _paged_wells(
-        data_dir,
-        where,
-        [*parameters, *filter_parameters],
-        page=page,
-        page_size=page_size,
-        sort_by=sort_by,
-        sort_direction=sort_direction,
-    )
+        predicates = [f"contains(lower({field}), lower(?))" for field in fields for _ in terms]
+        checks.append("(" + " OR ".join(predicates) + ")")
+        args = terms * len(fields) + args
+    return _paged_wells(data_dir, _where(checks + filters_sql), args, page=page, page_size=page_size,
+                        sort_by=sort_by, sort_direction=sort_direction, exact_api=exact_api)
 
 
 def _evidence_rows(
@@ -626,34 +491,49 @@ def _evidence_rows(
         _require(data_dir, key)
     if not terms:
         return {"war": [], "attachments": []}
-    api_filter_war = "AND main.API_WELL_NUMBER = ?" if api_well_number else ""
-    api_filter_attachment = "AND attachment.API_WELL_NUMBER = ?" if api_well_number else ""
-    if match_mode == "fuzzy":
-        fragments = _fuzzy_fragments(terms)
-        war_condition = " OR ".join(
-            "STRPOS(LOWER(COALESCE(remarks.TEXT_REMARK, '')), ?) > 0"
-            for _ in fragments
-        ) or "FALSE"
-        attachment_condition = " OR ".join(
-            "STRPOS(LOWER(COALESCE(attachment.ATT_NAME, '')), ?) > 0"
-            for _ in fragments
-        ) or "FALSE"
-        war_parameters = fragments
-        attachment_parameters = fragments
-    else:
-        war_condition = " OR ".join(
-            "STRPOS(LOWER(COALESCE(remarks.TEXT_REMARK, '')), LOWER(?)) > 0"
-            for _ in terms
-        )
-        attachment_condition = " OR ".join(
-            "STRPOS(LOWER(COALESCE(attachment.ATT_NAME, '')), LOWER(?)) > 0"
-            for _ in terms
-        )
-        war_parameters = terms
-        attachment_parameters = terms
+    fuzzy = match_mode == "fuzzy"
+    folded = [term.casefold() for term in terms]
 
-    war = duckdb_df(
-        f"""
+    def score(text: str) -> float:
+        haystack = text.casefold()
+        best = 0.0
+        for term in folded:
+            best = max(best, _fuzzy_score(term, haystack, partial, threshold))
+            if best == 100:
+                break
+        return best
+
+    def matched(sql, field, api_field, *, grouped=False):
+        # Score every candidate before filtering and stream only matching rows.
+        params = []
+        condition = f"trim(coalesce({field}, '')) <> ''"
+        if api_well_number:
+            condition += f" AND {api_field} = ?"
+            params.append(api_well_number)
+        if fuzzy:
+            condition += f" AND evidence_score({field}) >= ?"
+            params.append(threshold)
+        else:
+            condition += f" AND regexp_matches({field}, ?)"
+            params.append(_evidence_pattern(terms))
+        query = sql + " WHERE " + condition + (" GROUP BY ALL" if grouped else "")
+        rows = []
+        with duckdb.connect() as db:
+            if fuzzy:
+                db.create_function("evidence_score", score, ["VARCHAR"], "DOUBLE")
+            with db.sql(query, params=params).to_arrow_reader(batch_size=512) as reader:
+                for batch in reader:
+                    for row in batch.to_pylist():
+                        if fuzzy:
+                            row["match_score"] = round(row["match_score"], 1)
+                        if not grouped:
+                            row["match_text"] = _match_snippet(row["match_text"], terms, exact=not fuzzy)
+                        rows.append(to_jsonable(row))
+        return rows
+
+    war_score = ", evidence_score(remarks.TEXT_REMARK) AS match_score" if fuzzy else ""
+    file_score = ", evidence_score(attachment.ATT_NAME) AS match_score" if fuzzy else ""
+    war_rows = matched(f"""
         SELECT DISTINCT
             main.API_WELL_NUMBER AS api_well_number,
             NULLIF(TRIM(CONCAT_WS(' ', borehole.WELL_NAME, borehole.WELL_NAME_SUFFIX)), '')
@@ -663,17 +543,13 @@ def _evidence_rows(
             main.SN_WAR AS report_id,
             main.WAR_START_DT AS start_date,
             main.WAR_END_DT AS end_date,
-            remarks.TEXT_REMARK AS match_text
+            remarks.TEXT_REMARK AS match_text{war_score}
         FROM {parquet_sql(data_dir, "war_text")} remarks
         JOIN {parquet_sql(data_dir, "war_main")} main USING (SN_WAR)
         LEFT JOIN {parquet_sql(data_dir, "boreholes")} borehole
           ON main.API_WELL_NUMBER = borehole.API_WELL_NUMBER
-        WHERE ({war_condition}) {api_filter_war}
-        """,
-        [*war_parameters, *([api_well_number] if api_well_number else [])],
-    )
-    attachments = duckdb_df(
-        f"""
+        """, "remarks.TEXT_REMARK", "main.API_WELL_NUMBER")
+    attachment_rows = matched(f"""
         SELECT
             attachment.API_WELL_NUMBER AS api_well_number,
             NULLIF(TRIM(CONCAT_WS(' ', borehole.WELL_NAME, borehole.WELL_NAME_SUFFIX)), '')
@@ -684,56 +560,19 @@ def _evidence_rows(
             attachment.ATT_EXTENSION AS attachment_extension,
             attachment.BUS_ASC_NAME AS business_association,
             attachment.Source AS source,
-            COUNT(*) AS duplicate_count
+            COUNT(*) AS duplicate_count{file_score}
         FROM {parquet_sql(data_dir, "attachments")} attachment
         LEFT JOIN {parquet_sql(data_dir, "boreholes")} borehole
           ON attachment.API_WELL_NUMBER = borehole.API_WELL_NUMBER
-        WHERE ({attachment_condition}) {api_filter_attachment}
-        GROUP BY ALL
-        """,
-        [*attachment_parameters, *([api_well_number] if api_well_number else [])],
-    )
-    war_rows = _records(war)
-    attachment_rows = _records(attachments)
-    if match_mode == "fuzzy":
-        def score(rows: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
-            selected = []
-            for row in rows:
-                text = str(row.get(field) or "")
-                value = max(_fuzzy_score(term, text, partial) for term in terms)
-                if value < threshold:
-                    continue
-                row["match_score"] = round(value, 1)
-                if field == "match_text":
-                    row[field] = _match_snippet(text, terms)
-                selected.append(row)
-            return sorted(
-                selected,
-                key=lambda row: (
-                    -float(row["match_score"]),
-                    str(row["api_well_number"]),
-                    str(row.get(field) or ""),
-                ),
-            )
-        war_rows = score(war_rows, "match_text")
-        attachment_rows = score(attachment_rows, "attachment_name")
+        """, "attachment.ATT_NAME", "attachment.API_WELL_NUMBER", grouped=True)
+    if fuzzy:
+        for rows, key in ((war_rows, "match_text"), (attachment_rows, "attachment_name")):
+            rows.sort(key=lambda row: (-row["match_score"], row["api_well_number"], str(row.get(key) or "")))
     else:
-        for row in war_rows:
-            row["match_text"] = _match_snippet(row.get("match_text"), terms)
-        war_rows.sort(
-            key=lambda row: (
-                str(row.get("start_date") or ""),
-                str(row.get("report_id") or ""),
-            ),
-            reverse=True,
-        )
-        attachment_rows.sort(
-            key=lambda row: (
-                str(row.get("api_well_number") or ""),
-                str(row.get("attachment_name") or ""),
-                str(row.get("source") or ""),
-            )
-        )
+        war_rows.sort(key=lambda row: (str(row.get("start_date") or ""), str(row.get("report_id") or "")),
+                      reverse=True)
+        attachment_rows.sort(key=lambda row: (row["api_well_number"], str(row.get("attachment_name") or ""),
+                                             str(row.get("source") or "")))
     return {"war": war_rows, "attachments": attachment_rows}
 
 
@@ -758,6 +597,9 @@ def _group_evidence(
                     "_attachments": [],
                 },
             )
+            for key in ("well_name", "operator_name", "field_name"):
+                if row.get(key) and (not group.get(key) or (not fuzzy and row[key] > group[key])):
+                    group[key] = row[key]
             group[f"_{kind}"].append(row)
     rows = []
     for group in grouped.values():
@@ -819,7 +661,7 @@ def search_evidence(
     partial: bool = True,
     sort_by: str = "matches",
 ) -> dict[str, Any]:
-    terms = [term.strip() for term in query.split(",") if term.strip()][:10]
+    terms = _search_terms(query)
     matches = _evidence_rows(
         data_dir,
         terms,
@@ -858,7 +700,7 @@ def evidence_detail(
     threshold: int = 90,
     partial: bool = True,
 ) -> dict[str, Any]:
-    terms = [term.strip() for term in query.split(",") if term.strip()][:10]
+    terms = _search_terms(query)
     matches = _evidence_rows(
         data_dir,
         terms,
@@ -869,6 +711,7 @@ def evidence_detail(
     ) if terms else {"war": [], "attachments": []}
 
     def page_rows(rows: list[dict[str, Any]], page: int) -> dict[str, Any]:
+        page = min(page, max(1, (len(rows) + page_size - 1) // page_size))
         offset = (page - 1) * page_size
         return {
             "rows": rows[offset : offset + page_size],
@@ -1130,6 +973,13 @@ def search_approvals(
     date_to: str | None = None,
 ) -> dict[str, Any]:
     _require(data_dir, "asset_approvals")
+    # A group placeholder is not an asset identifier, even when filtering or counting.
+    approved_assets = f"""
+        SELECT * REPLACE (
+            CASE WHEN asset_type = 'unresolved' AND asset_identifier = approval_group_id
+                 THEN NULL ELSE asset_identifier END AS asset_identifier
+        ) FROM {parquet_sql(data_dir, "asset_approvals")}
+    """
     conditions: list[str] = []
     parameters: list[Any] = []
     if query:
@@ -1157,7 +1007,7 @@ def search_approvals(
     matched = duckdb_df(
         f"""
         SELECT *
-        FROM {parquet_sql(data_dir, "asset_approvals")}
+        FROM ({approved_assets})
         {where}
         ORDER BY event_date DESC NULLS LAST, approval_event_id
         """,
@@ -1189,7 +1039,7 @@ def search_approvals(
         linked = duckdb_df(
             f"""
             SELECT *
-            FROM {parquet_sql(data_dir, "asset_approvals")}
+            FROM ({approved_assets})
             WHERE approval_group_id IN ({placeholders})
             ORDER BY
                 event_date DESC NULLS LAST,
@@ -1227,15 +1077,12 @@ def search_approvals(
                 "operator_name": header.get("operator_name"),
                 "short_description": header.get("short_description"),
                 "region": header.get("region"),
-                "asset_count": len(assets),
+                "asset_count": sum(item["asset_identifier"] is not None for item in assets),
                 "assets": [
                     {
                         "approval_event_id": item.get("approval_event_id"),
                         "asset_type": item.get("asset_type"),
-                        "asset_identifier": None if (
-                            item.get("asset_type") == "unresolved"
-                            and item.get("asset_identifier") == item.get("approval_group_id")
-                        ) else item.get("asset_identifier"),
+                        "asset_identifier": item.get("asset_identifier"),
                         "link_method": item.get("link_method"),
                         "source_row_number": item.get("source_row_number"),
                         "matches_filter": (
@@ -1253,7 +1100,7 @@ def search_approvals(
         "page": page,
         "page_size": page_size,
         "total_count": len(group_keys),
-        "matching_asset_count": len(rows),
+        "matching_asset_count": int(matched["asset_identifier"].count()),
     }
 
 
@@ -1354,6 +1201,10 @@ def well_applications(
                 CAST(permit.BUS_ASC_NAME AS VARCHAR) AS operator_name,
                 CAST(permit.RIG_NAME AS VARCHAR) AS rig_name,
                 CAST(permit.RIG_ID_NUM AS VARCHAR) AS rig_id,
+                NULL::VARCHAR AS operation_description,
+                NULL::VARCHAR AS rig_type_code,
+                NULL::TIMESTAMP AS abs_certificate_expiration,
+                NULL::TIMESTAMP AS coast_guard_certificate_expiration,
                 {apd_document_count}::BIGINT AS document_count,
                 0::BIGINT AS question_count,
                 0::BIGINT AS response_count,
@@ -1371,6 +1222,30 @@ def well_applications(
     if parquet_path(data_dir, "apm_applications").is_file():
         apm_document_join = ""
         apm_document_count = "application.attachment_count"
+        operation = rig_name = rig_type = "NULL::VARCHAR"
+        abs_expiry = cg_expiry = "NULL::TIMESTAMP"
+        property_join = rig_join = ""
+        # Group before the joins so repeated source rows do not multiply filings.
+        if parquet_path(data_dir, "apm_main_prop").is_file():
+            operation = "prop.description"
+            property_join = f"""
+                LEFT JOIN (
+                    SELECT SN_APM::VARCHAR AS id, max(nullif(trim(APM_OP_DESC::VARCHAR), '')) AS description
+                    FROM {parquet_sql(data_dir, "apm_main_prop")} GROUP BY 1
+                ) prop ON prop.id = application.application_id::VARCHAR
+            """
+        if parquet_path(data_dir, "apm_rig_view").is_file():
+            rig_name, rig_type = "rig.name", "rig.type_code"
+            abs_expiry, cg_expiry = "rig.abs_expiry", "rig.cg_expiry"
+            rig_join = f"""
+                LEFT JOIN (
+                    SELECT RIG_ID_NUM::VARCHAR AS id, max(RIG_NAME::VARCHAR) AS name,
+                           max(RIG_TYPE_CODE::VARCHAR) AS type_code,
+                           max(try_cast(ABS_CERT_EXPR_DT AS TIMESTAMP)) AS abs_expiry,
+                           max(try_cast(CG_CERT_EXPR_DT AS TIMESTAMP)) AS cg_expiry
+                    FROM {parquet_sql(data_dir, "apm_rig_view")} GROUP BY 1
+                ) rig ON rig.id = application.rig_id::VARCHAR
+            """
         if attachments:
             apm_document_join = f"""
                 LEFT JOIN (
@@ -1395,8 +1270,12 @@ def well_applications(
                 CAST(application.work_commences_date AS TIMESTAMP)
                     AS requested_work_date,
                 CAST(application.operator_name AS VARCHAR) AS operator_name,
-                NULL::VARCHAR AS rig_name,
+                {rig_name} AS rig_name,
                 CAST(application.rig_id AS VARCHAR) AS rig_id,
+                {operation} AS operation_description,
+                {rig_type} AS rig_type_code,
+                {abs_expiry} AS abs_certificate_expiration,
+                {cg_expiry} AS coast_guard_certificate_expiration,
                 {apm_document_count}::BIGINT AS document_count,
                 CAST(application.question_count AS BIGINT) AS question_count,
                 CAST(application.response_count AS BIGINT) AS response_count,
@@ -1406,6 +1285,8 @@ def well_applications(
                     AS source_duplicate_count
             FROM {parquet_sql(data_dir, "apm_applications")} AS application
             {apm_document_join}
+            {property_join}
+            {rig_join}
             WHERE CAST(application.api_well_number AS VARCHAR) = ?
             """
         )
@@ -1547,6 +1428,30 @@ def _paged(rows: list[dict[str, Any]], page: int, page_size: int) -> dict[str, A
     }
 
 
+def _rig_register(data_dir: Path, rows: list[dict]) -> dict[str, dict] | None:
+    """Link integral APM rig IDs to a unique registry row without changing filing evidence."""
+    if not parquet_path(data_dir, "apm_rig_view").is_file():
+        return None
+    # Some releases publish 47935.0 in applications and 47935 in the registry.
+    # Reject fractional IDs and preserve the exact source string in the lookup.
+    ids = {str(row["rig_id"]) for row in rows if row.get("source_family") == "APM"
+           and re.fullmatch(r"[0-9]+(?:[.]0+)?", str(row.get("rig_id")))}
+    if not ids:
+        return {}
+    found = duckdb_df(f"""
+        SELECT selected.id AS application_rig_id, rig.RIG_ID_NUM AS register_id,
+               rig.RIG_NAME AS rig_name, rig.RIG_TYPE_CODE AS rig_type_code,
+               try_cast(rig.ABS_CERT_EXPR_DT AS TIMESTAMP) AS abs_certificate_expiration,
+               try_cast(rig.CG_CERT_EXPR_DT AS TIMESTAMP) AS coast_guard_certificate_expiration
+        FROM (SELECT unnest(?::VARCHAR[]) AS id) selected
+        JOIN {parquet_sql(data_dir, "apm_rig_view")} rig
+          ON regexp_replace(selected.id, '[.]0+$', '') = rig.RIG_ID_NUM::VARCHAR
+        QUALIFY count(*) OVER (PARTITION BY selected.id) = 1
+        ORDER BY selected.id
+    """, [sorted(ids)])
+    return {row.pop("application_rig_id"): row for row in _records(found)}
+
+
 def well_applications_page(
     data_dir: Path,
     api_well_number: str,
@@ -1573,6 +1478,12 @@ def well_applications_page(
         ]
     result = _paged(rows, page, page_size)
     result["warnings"] = data.get("warnings", [])
+    result["rig_register"] = _rig_register(data_dir, result["rows"])
+    if any(key != str(row["register_id"]) for key, row in (result["rig_register"] or {}).items()):
+        result["warnings"].append(
+            "Rig register matches use integer-equivalent IDs. Certificate dates belong to the register, "
+            "not necessarily the filing date."
+        )
     return result
 
 
@@ -3362,6 +3273,51 @@ def _search_pipelines_parquet(
     }
 
 
+def _pipeline_attributes(row):
+    return {
+        "segment_number": row.get("SEGMENT_NUM"), "segment_length_ft": row.get("SEG_LENGTH"),
+        "status_code": row.get("STATUS_CODE"), "size_code": row.get("PPL_SIZE_CODE"),
+        "row_number": row.get("ROW_NUMBER"), "product_code": row.get("PROD_CODE"),
+        "approval_code": row.get("APRV_CODE"), "company": row.get("SDE_COMPANY_DESG"),
+    }
+
+
+def _published_segments(data_dir, warnings, segment=None):
+    """Look up verified attributes. The Parquet index sorts segment IDs as text."""
+    if not (data_dir / "app_ready" / "current.json").is_file():
+        return None
+    from well_research_sources import Sources
+    sources = Sources(data_dir)
+    try:
+        path = sources.artifact("pipelines/segments.parquet")
+        condition = " WHERE id = ?" if segment is not None else ""
+        params = [str(path), segment] if segment is not None else [str(path)]
+        rows = [json.loads(r["payload"]) for r in sources._rows(
+            "SELECT payload FROM read_parquet(?)" + condition + " ORDER BY id", params)]
+    except (ResearchDataError, duckdb.Error, KeyError, ValueError) as error:
+        warnings.append(f"Pipeline inventory unavailable, trying local attributes. {error}")
+        return None
+    if segment is not None:
+        return rows
+
+    # Read only the ordered IDs, so paging agrees with the desktop across filters.
+    try:
+        index = sources.artifact("pipelines/map.section.json.gz")
+        ordered = sources._rows("""
+            SELECT feature.properties.segment_number AS id
+            FROM (SELECT unnest(data.geojson.features) AS feature
+                  FROM read_json(?, maximum_object_size=67108864,
+                       columns={data:'STRUCT(geojson STRUCT(features STRUCT(properties STRUCT(segment_number BIGINT))[]))'}))
+        """, [str(index)])
+        ranks = {row["id"]: index for index, row in enumerate(ordered)}
+        if len(ranks) != len(rows) or any(row["segment_number"] not in ranks for row in rows):
+            raise ValueError("segment inventories differ")
+        rows.sort(key=lambda row: ranks[row["segment_number"]])
+    except (ResearchDataError, duckdb.Error, ValueError, KeyError) as error:
+        warnings.append(f"Desktop pipeline ordering unavailable. Using inventory ID order. {error}")
+    return rows
+
+
 def search_pipelines(
     data_dir: Path,
     *,
@@ -3374,18 +3330,8 @@ def search_pipelines(
 ) -> dict[str, Any]:
     # The verified publication includes exactly the GIS segments used by the desktop.
     inventory = "pipelines/segments.parquet"
-    normalized_rows = None
     warnings = []
-    if (data_dir / "app_ready" / "current.json").is_file():
-        from well_research_sources import Sources
-        sources = Sources(data_dir)
-        try:
-            path = sources.artifact(inventory)
-            normalized_rows = [json.loads(row["payload"]) for row in sources._rows(
-                "SELECT payload FROM read_parquet(?)", [str(path)]
-            )]
-        except (ResearchDataError, duckdb.Error, KeyError, ValueError) as error:
-            warnings.append(f"Pipeline inventory unavailable, trying local attributes. {error}")
+    normalized_rows = _published_segments(data_dir, warnings)
     if normalized_rows is None:
         inventory = "Pipelines.gdb"
         source_rows, messages = _gdb_property_rows(
@@ -3405,19 +3351,7 @@ def search_pipelines(
             result["warnings"] = warnings
             return result
 
-        normalized_rows = [
-            {
-                "segment_number": row.get("SEGMENT_NUM"),
-                "segment_length_ft": row.get("SEG_LENGTH"),
-                "status_code": row.get("STATUS_CODE"),
-                "size_code": row.get("PPL_SIZE_CODE"),
-                "row_number": row.get("ROW_NUMBER"),
-                "product_code": row.get("PROD_CODE"),
-                "approval_code": row.get("APRV_CODE"),
-                "company": row.get("SDE_COMPANY_DESG"),
-            }
-            for row in source_rows
-        ]
+        normalized_rows = [_pipeline_attributes(row) for row in source_rows]
 
     def equals(value: Any, expected: str | None) -> bool:
         return not expected or str(value or "").strip().casefold() == expected.strip().casefold()
@@ -3511,25 +3445,18 @@ def pipeline_detail(
     sample_limit: int | None = 10,
 ) -> dict[str, Any]:
     _require(data_dir, "pipeline_permit_segments")
-    source_rows, warnings = _gdb_property_rows(
-        data_dir, "Pipelines", "Pipelines"
-    )
+    warnings = []
     burial = _installation_burial(data_dir, segment_number, warnings)
-    source_attributes = None
-    if source_rows is not None:
-        wanted = _asset_key(segment_number)
-        for source in source_rows:
-            if _asset_key(source.get("SEGMENT_NUM")) == wanted:
-                source_attributes = {
-                    "segment_number": source.get("SEGMENT_NUM"),
-                    "segment_length_ft": source.get("SEG_LENGTH"),
-                    "status_code": source.get("STATUS_CODE"),
-                    "size_code": source.get("PPL_SIZE_CODE"),
-                    "row_number": source.get("ROW_NUMBER"),
-                    "product_code": source.get("PROD_CODE"),
-                    "approval_code": source.get("APRV_CODE"),
-                    "company": source.get("SDE_COMPANY_DESG"),
-                }
+    published = _published_segments(data_dir, warnings, _asset_key(segment_number))
+    source_attributes = published[0] if published else None
+    if published is None:
+        source_rows, messages = _gdb_property_rows(data_dir, "Pipelines", "Pipelines")
+        warnings.extend(messages)
+        for source in source_rows or []:
+            if _asset_key(source.get("SEGMENT_NUM")) == _asset_key(segment_number):
+                source_attributes = _pipeline_attributes(source)
+                if burial["status"] != "source_unavailable":
+                    source_attributes["burial_code"] = burial["raw_code"]
                 break
     permits = duckdb_df(
         f"""

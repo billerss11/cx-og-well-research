@@ -35,7 +35,7 @@ advanced override; never require the user to understand or configure it.
 
 ## Route
 
-- Discovery/evidence: `wells search|suggestions|filter-options`; `evidence search|detail`.
+- Discovery and evidence. Use `wells search|suggestions|filter-options` for well metadata. Search WAR remarks and attachment names with `evidence search|detail`. Exact evidence searches use whole words or phrases.
 - Known API: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
 - Fields and production. Use `fields list|wells|compare|trajectory-comparison` for well sets, `fields leases` for borehole links, and `fields lease-context` for Appendix A, active leases and fallback blocks. For selected series use `production compare` with repeated `--series-key`. See [production.md](references/production.md).
 - Engineering reports. Search by English or Chinese terms with `engineering list --query <term>`. Use `engineering describe <topic>` for published versions, columns, filters and units. Use `engineering <topic>`, `annual`, `series` or `suggestions`. Use `well pressure-control <api>` or `well logging-runs <api>` for one well. Read [engineering.md](references/engineering.md) for all 32 topics, comparisons and threshold rules.

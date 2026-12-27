@@ -670,8 +670,8 @@ def _dossier_datasets(sections: list[str] | None) -> list[str]:
         },
         "war": {"war_main", "war_text"},
         "war_remarks": {"war_main", "war_text"},
-        "applications": {"apd_main", "apm_applications", "application_attachments"},
-        "permits": {"apd_main", "apm_applications", "application_attachments"},
+        "applications": {"apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"},
+        "permits": {"apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"},
         "documents": {"frs", "application_attachments"},
         "approvals": {"asset_approvals"},
         "timeline": {
@@ -725,7 +725,7 @@ def _batch_datasets(section: str) -> list[str]:
         "data-coverage": list(COVERAGE_DATASETS),
         "relationships": ["boreholes", "company_all", "lease_data", "structures"],
         "production": ["production", "boreholes"],
-        "applications": ["apd_main", "apm_applications", "application_attachments"],
+        "applications": ["apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"],
         "documents": ["frs", "application_attachments"],
         "timeline": [
             "apd_main",
@@ -956,7 +956,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data,
             data_dir=data_dir,
             datasets=list(dict.fromkeys(["boreholes", "structures", "war_text", "attachments", *COVERAGE_DATASETS])),
-            source_family="BSEE well, structure, WAR, and attachment data",
+            source_family="BSEE well and platform metadata with evidence coverage",
             warnings=warnings,
             join_identifier="API_WELL_NUMBER; SN_WAR; surface location structure match",
             units={
@@ -1479,7 +1479,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             vars(args),
             data,
             data_dir=data_dir,
-            datasets=["apd_main", "apm_applications", "application_attachments"],
+            datasets=["apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"],
             source_family="BSEE APD and eWell APM applications",
             join_identifier="API_WELL_NUMBER",
             warnings=data.get("warnings", []),

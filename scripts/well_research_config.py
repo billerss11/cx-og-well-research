@@ -212,6 +212,8 @@ DATASET_CATALOG = {
         ("SN_APD_CSNG_INTV_FK",),
         required=True,
     ),
+    "apm_main_prop": _dataset("df_apm_main_prop.parquet", "applications"),
+    "apm_rig_view": _dataset("df_apm_rig_view.parquet", "applications"),
     "apm_applications": _dataset("df_apm_applications.parquet", "applications"),
     "apm_events": _dataset("df_apm_events.parquet", "applications"),
     "apm_main_prop_narrative": _dataset(
