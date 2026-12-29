@@ -97,7 +97,7 @@ def test_paired_api_lookup_and_geology_receipt(tmp_path, write_parquet):
         "well_apis": ", ".join((API_A, API_B)),
     }
     publish(tmp_path, write_parquet, {
-        "sand_pressure": (1, [
+        "sand_pressure": (2, [
             row,
             dict(row, sand_id=101, api_b=API_C, gap_psi=1300, well_apis=", ".join((API_A, API_C))),
         ]),
@@ -163,5 +163,6 @@ def test_discover_by_bilingual_column_and_convert_source_rows(tmp_path):
     converted = _metric_rows({"columns": dict.fromkeys(source, "number"), "rows": [source]})
     row = converted["rows"][0]["values"]
     assert row == pytest.approx({"top_md_m": 3.048, "cut_1a_pct": 45, "gap_kpa": 689.4757293168,
-                                "gas_m3_per_day": 56.633693184})
+                                "gas_m3_per_day": 56.633693184,
+                                "pressure_gradient_kpa_m": 0.55 * 6.894757293168 / 0.3048})
     assert source["cut_1a"] == 0.45

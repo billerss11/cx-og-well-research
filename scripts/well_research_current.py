@@ -12,6 +12,7 @@ import duckdb
 import pandas as pd
 from rapidfuzz import fuzz
 
+from well_research_bhp import BHP_UNITS, bhp_metric_values, bhp_source_units
 from well_research_casing import (
     build_apd_casing,
     build_casing_comparison,
@@ -1998,13 +1999,15 @@ def _well_timeline_event_detail(
         query = source_queries.get(source)
         if query:
             dataset_key, condition, parameters = query
-            add_section(
+            section = add_section(
                 "source-record",
                 f"{source} source record",
                 (dataset_key,),
                 f"SELECT * FROM {parquet_sql(data_dir, dataset_key)} WHERE {condition}",
                 parameters,
             )
+            if source == "BHP" and section is not None:
+                section["bhp_units"] = [bhp_source_units(row) for row in section["rows"]]
 
     return {
         "event": event,
@@ -2580,6 +2583,15 @@ def _platform_lifecycle(source: dict[str, Any], register: dict[str, Any]) -> dic
     return {"install_date": install, "removal_date": removal, "status": "removed" if removal else "active"}
 
 
+def _platform_search_keys(query: str | None) -> dict[str, int]:
+    query = (query or "").strip().casefold()
+    pair = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,9})", query)
+    if pair:
+        return {"complex_id": int(pair[1]), "structure_number": int(pair[2])}
+    complex_id = re.fullmatch(r"complex:([0-9]{1,9})", query)
+    return {"complex_id": int(complex_id[1])} if complex_id else {}
+
+
 def _search_platforms_parquet(
     data_dir: Path,
     *,
@@ -2595,7 +2607,12 @@ def _search_platforms_parquet(
     _require(data_dir, "structures")
     conditions = []
     parameters: list[Any] = []
-    if query:
+    keys = _platform_search_keys(query)
+    for field, value in keys.items():
+        column = {"complex_id": "COMPLEX_ID_NUM", "structure_number": "STRUCTURE_NUMBER"}[field]
+        conditions.append(f"TRY_CAST({column} AS DOUBLE) = ?")
+        parameters.append(value)
+    if query and not keys:
         conditions.append(
             "LOWER(CONCAT_WS(' ', STRUCTURE_NAME, STRUCTURE_NUMBER, COMPLEX_ID_NUM, "
             "BUS_ASC_NAME, FIELD_NAME_CODE, LEASE_NUMBER, AREA_CODE, BLOCK_NUMBER)) "
@@ -2621,6 +2638,7 @@ def _search_platforms_parquet(
             conditions.append(f"LOWER(CAST({column} AS VARCHAR)) {comparator}")
             parameters.append(f"%{value.strip()}%" if column == "BUS_ASC_NAME" else value.strip())
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    source = _platform_register_sql(data_dir)
     frame = duckdb_df(
         f"""
         SELECT
@@ -2640,7 +2658,7 @@ def _search_platforms_parquet(
             MAJ_STRUC_FLAG AS major_structure_flag,
             MANNED_24_HR_FL AS manned_24_hour_flag,
             COUNT(*) OVER() AS _total_count
-        FROM {_platform_register_sql(data_dir)}
+        FROM {source}
         {where}
         ORDER BY status, operator, structure_name, complex_id, structure_number
         LIMIT ? OFFSET ?
@@ -2648,6 +2666,8 @@ def _search_platforms_parquet(
         [*parameters, page_size, (page - 1) * page_size],
     )
     total = int(frame.iloc[0]["_total_count"]) if not frame.empty else 0
+    if frame.empty and page > 1:
+        total = int(duckdb_df(f"SELECT count(*) FROM {source} {where}", parameters).iat[0, 0])
     if "_total_count" in frame:
         frame = frame.drop(columns=["_total_count"])
     return {
@@ -2752,10 +2772,14 @@ def search_platforms(
         return not expected or str(value or "").strip().casefold() == expected.strip().casefold()
 
     filtered = []
+    keys = _platform_search_keys(query)
     for row in normalized_rows:
-        searchable = " ".join(str(value or "") for value in row.values())
-        if query and query.strip().casefold() not in searchable.casefold():
+        if any(_asset_key(row[key]) != str(value) for key, value in keys.items()):
             continue
+        if query and not keys:
+            searchable = " ".join(str(value or "") for value in row.values())
+            if query.strip().casefold() not in searchable.casefold():
+                continue
         if status and row["status"] != status.strip().casefold():
             continue
         if not contains(row.get("operator"), company):
@@ -3754,15 +3778,18 @@ def raw_well_records(
     *,
     page: int = 1,
     page_size: int = 25,
+    metric: bool = False,
 ) -> dict[str, Any]:
     if dataset not in RAW_DATASETS:
         raise ValueError(
             f"Unknown raw dataset '{dataset}'. Use one of: {', '.join(sorted(RAW_DATASETS))}"
         )
     key, api_column = RAW_DATASETS[dataset]
+    if metric and key != "bhp":
+        raise ValueError("--metric requires the bhp_surveys raw dataset")
     if not parquet_path(data_dir, key).is_file():
         warning = f"Missing optional dataset: {DATASETS[key]}"
-        return {
+        result = {
             "dataset": dataset,
             "rows": [],
             "page": page,
@@ -3771,6 +3798,11 @@ def raw_well_records(
             "warning": warning,
             "warnings": [warning],
         }
+        if key == "bhp":
+            result.update(units=BHP_UNITS, bhp_units=[])
+            if metric:
+                result["bhp_metric"] = []
+        return result
     if dataset in {"eor_completions", "hydrocarbon_intervals"}:
         _require(data_dir, "eor_main")
         record_id = "SN_EOR_WELL_COMP" if dataset == "eor_completions" else "SN_HC_BEARING_INTVL"
@@ -3787,25 +3819,36 @@ def raw_well_records(
         return {"dataset": dataset, "rows": _records(frame), "page": page, "page_size": page_size, "total_count": total}
     if api_column:
         target = norm_api(api_well_number)
+        source = parquet_sql(data_dir, key)
+        where = f"""regexp_replace(CAST("{api_column}" AS VARCHAR), '[^0-9]', '', 'g') = ?"""
         frame = duckdb_df(
             f"""
             SELECT *, COUNT(*) OVER() AS _total_count
-            FROM {parquet_sql(data_dir, key)}
-            WHERE regexp_replace(CAST("{api_column}" AS VARCHAR), '[^0-9]', '', 'g') = ?
+            FROM {source}
+            WHERE {where}
             LIMIT ? OFFSET ?
             """,
             [target, page_size, (page - 1) * page_size],
         )
         total = int(frame.iloc[0]["_total_count"]) if not frame.empty else 0
+        if key == "bhp" and frame.empty and page > 1:
+            total = int(duckdb_df(f"SELECT count(*) FROM {source} WHERE {where}", [target]).iat[0, 0])
         if "_total_count" in frame:
             frame = frame.drop(columns=["_total_count"])
-        return {
+        rows = _records(frame)
+        result = {
             "dataset": dataset,
-            "rows": _records(frame),
+            "rows": rows,
             "page": page,
             "page_size": page_size,
             "total_count": total,
         }
+        if key == "bhp":
+            units = [bhp_source_units(row) for row in rows]
+            result.update(units=BHP_UNITS, bhp_units=units)
+            if metric:
+                result["bhp_metric"] = [bhp_metric_values(row, unit) for row, unit in zip(rows, units)]
+        return result
 
     legacy = build_legacy_dossier(
         data_dir,

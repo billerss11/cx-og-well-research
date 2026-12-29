@@ -62,6 +62,28 @@ def test_history_distinguishes_missing_and_zero(tmp_path):
     assert data["month"] == "2020-02" and data["summary"]["producing_wells"] == 0
 
 
+def test_cumulative_batch_keeps_opening_balance_and_missing_months(tmp_path):
+    wells = pd.DataFrame([dict(API_WELL_NUMBER=API, WELL_NAME="A", REGION_CODE="G",
+                               SURF_LONGITUDE_WGS84=-90, SURF_LATITUDE_WGS84=27)])
+    wells.attrs["coordinate_version"] = COORDINATE_VERSION
+    wells.to_parquet(tmp_path / "df_boreholes.parquet")
+    pd.DataFrame({
+        "Api Well Number": [API] * 3, "Production Date": [date(2019, 12, 1), date(2020, 1, 1), date(2020, 3, 1)],
+        "Monthly Oil Volume": [10, 0, 3], "Monthly Gas Volume": [2, None, 4], "Monthly Water Volume": [None, 2, 1],
+    }).to_parquet(tmp_path / "df_gom_production.parquet")
+    selection = ["--grid-km", "10", "--product", "gas_mcf"]
+    request = ["history", "batch", "production", "2020-01", "2020-02", "2020-03", "--cumulative", *selection]
+    data = execute(tmp_path, request)["data"]
+    for frame, latest, expected in zip(data["frames"], ["2020-01", "2020-01", "2020-03"], [2, 2, 6], strict=True):
+        individual = execute(tmp_path, ["history", "cumulative", "production", frame["period"], *selection])["data"]
+        assert data["version"] == individual["version"]
+        assert frame == {key: individual[key] for key in frame}
+        assert frame["rows"][0]["last_reported_month"] == latest
+        assert frame["grid"]["cells"][0]["value"] == expected
+    with pytest.raises(ValueError, match="consecutive"):
+        execute(tmp_path, ["history", "batch", "production", "2020-01", "2020-03"])
+
+
 def test_selection_refuses_truncation_empty_and_bad_ids(tmp_path):
     path = tmp_path / "wells.json"
     for item in ([], [123456789012], {"data": {"total_count": 2, "rows": [{"api": API}]}}):
@@ -84,7 +106,7 @@ def test_scan_identifiers_are_series_specific(tmp_path):
     assert result["data"]["total_count"] == 1
     row = result["data"]["rows"][0]
     assert (row["series"], row["document_id"], row["pages"]) == ("PLANS", "43", 7)
-    assert "path" not in row and "available" not in row
+    assert "path" not in row and row["available"] is None
     matched = execute(tmp_path, ["scans", "search", "--query", "PLANS_43.pdf"])
     assert matched["data"]["rows"] == [row]
 
@@ -107,6 +129,11 @@ def test_indicators_apply_geometry_before_statistics_and_keep_all_matching_ids(t
     assert data["population"] == data["matching"] == 2
     assert len(data["rows"]) == 1 and data["mean"] == 150
     assert data["selected_apis"] == [API, "001234567891"]
+    grid = execute(tmp_path, [*request, "--geometry", "bottom", "--grid-km", "10"])["data"]["grid"]
+    assert grid["cells"] == [{"id": "C0R0", "column": 0, "row": 0, "records": 2,
+                              "known": 2, "value": 150, "band": 0}]
+    with pytest.raises(ValueError, match="supports these statistics"):
+        execute(tmp_path, [*request, "--grid-km", "10", "--statistic", "sum"])
     assert execute(tmp_path, request)["data"]["total_count"] == 0
     costs = execute(tmp_path, ["wells", "indicators", "--metric", "abandonment_cost_usd",
                                "--api", API, "--api", "999999999999"])["data"]

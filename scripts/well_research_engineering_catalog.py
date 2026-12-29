@@ -8,7 +8,7 @@ WELL_LOOKUP = "engineering/well_lookup.parquet"
 # Bump only the affected reports when a calculation changes. Old manifests are v1.
 REPORT_VERSIONS = {
     "reconciliation": 2, "pressure_control": 2, "sand_periods": 2, "sand_revisions": 2,
-    "sands": 2, "well_tests": 2,
+    "sands": 2, "well_tests": 2, "pressure": 2, "sand_pressure": 2,
 }
 
 ATLAS_EDITIONS = ("atlas_2023", "atlas_2024")
@@ -151,6 +151,7 @@ ANALYSES = {
             "oil_bbl_per_day": "bbl/day", "gas_mcf_per_day": "Mcf/day", "water_bbl_per_day": "bbl/day",
             "gas_oil_ratio": "as reported", "flowing_tubing_pressure": "psi",
             "shut_in_pressure": "psi", "casing_line_pressure": "psi",
+            "shut_in_bottomhole_pressure": "unit unverified",
         },
     ),
     "chemistry": Analysis(
@@ -236,6 +237,8 @@ ANALYSES = {
         """count(DISTINCT api) AS wells, count(pressure_change_source) AS pressure_pairs,
            count(*) FILTER (WHERE production_match_status = 'matched_completion_month') AS linked""",
         "BHP Survey · OGOR-A", "API / lease / field / completion / reservoir / test date",
+        {"pressure_at_depth_source": "psia", "prior_pressure_at_depth_source": "psia",
+         "pressure_change_source": "psi", "shut_in_pressure_source": "psia", "shut_in_time_source": "h"},
     ),
     "idle_wells": Analysis(
         "days_since_temporary_abandonment",

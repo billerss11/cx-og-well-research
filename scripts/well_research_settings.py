@@ -61,3 +61,27 @@ def save_data_dir(data_dir: Path) -> Path:
         encoding="utf-8",
     )
     return destination
+
+
+def publication_paths(data_dir: Path, keys) -> dict[str, Path]:
+    """Use optional local publication paths only when the CX configuration names this dataset."""
+    root = data_dir.parent
+    shared = root / "config.yaml"
+    if not shared.is_file():
+        return {}
+    try:
+        import yaml
+    except ImportError:
+        return {}
+    try:
+        config = {}
+        for path in (shared, root / "config.local.yaml"):
+            if path.is_file():
+                values = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if isinstance(values, dict):
+                    config.update(values)
+        if not config.get("PARQUET_FOLDER_PATH") or (root / config["PARQUET_FOLDER_PATH"]).resolve() != data_dir:
+            return {}
+        return {key: root / config[key] for key in keys if isinstance(config.get(key), str) and config[key]}
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return {}

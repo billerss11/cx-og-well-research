@@ -2,6 +2,8 @@
 
 Commands: `platforms search [filters]`; `platforms detail <complex> <structure>`; `pipelines search [--status code] [--product code] [--company text]`; `pipelines detail <segment> --history-page N --history-page-size N`.
 
+Use `platforms search --query 24080:1` for a structure or `--query complex:24080` for the whole complex.
+
 Platform detail covers attributes, approvals, removal history, authority history (federal/state lease, ROW, RUE), and INC/inspection history. Keep returned incident-row count separate from the independently reported INC count. Missing source data is not zero incidents.
 
 Use `data.lifecycle` in platform detail for installation and removal dates. When a GIS date is missing, the CLI checks the structure register for the same complex and structure number. Status follows the recorded removal date.

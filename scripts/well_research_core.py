@@ -10,6 +10,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from well_research_bhp import bhp_source_units
 from well_research_config import (
     CASING_UNITS,
     DATASETS,
@@ -163,7 +164,7 @@ def describe_table(data_dir: Path, table: str, limit: int) -> dict[str, Any]:
     sample_limit = max(limit, 0)
     sample = duckdb_df(f"SELECT * FROM {parquet_sql(data_dir, key)} LIMIT {sample_limit}")
     total_records = duckdb_df(f"SELECT COUNT(*) AS count FROM {parquet_sql(data_dir, key)}")
-    return {
+    result = {
         "kind": "table_description",
         "data_dir": str(data_dir),
         "table": key,
@@ -182,6 +183,9 @@ def describe_table(data_dir: Path, table: str, limit: int) -> dict[str, Any]:
         "records_sampled": int(len(sample)),
         "sample": top_rows(sample, None, sample_limit),
     }
+    if key == "bhp":
+        result["sample_units"] = [bhp_source_units(row) for row in result["sample"]]
+    return result
 
 
 def build_ranked_dataset(
@@ -206,7 +210,7 @@ def build_ranked_dataset(
         LIMIT ?
     """
     rows = duckdb_df(sql, [max(limit, 0)])
-    return {
+    result = {
         "kind": "ranked_dataset",
         "data_dir": str(data_dir),
         "table": key,
@@ -219,6 +223,10 @@ def build_ranked_dataset(
         "records": int(len(rows)),
         "sample": top_rows(rows, None, len(rows)),
     }
+    if key == "bhp":
+        result["sample_units"] = [bhp_source_units(row) for row in result["sample"]]
+        result["warnings"] = ["Raw BHP rankings include suspect and unverified readings. Check sample_units before comparing."]
+    return result
 
 
 def filter_api(df: pd.DataFrame, column: str, api: str) -> pd.DataFrame:

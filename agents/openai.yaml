@@ -1,6 +1,6 @@
 interface:
   display_name: "CX O&G Research"
-  short_description: "Research Gulf wells, geology and spatial measurements."
+  short_description: "Research Gulf wells, WAR events, geology and spatial data."
   default_prompt: "Use $cx-og-well-research to analyze CX Gulf of Mexico records and spatial measurements as text, preserving identifiers, time periods, units, calculation definitions, and evidence limitations."
 policy:
   allow_implicit_invocation: true

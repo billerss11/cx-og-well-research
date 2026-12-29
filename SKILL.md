@@ -1,6 +1,6 @@
 ---
 name: cx-og-well-research
-description: Research CX Gulf of Mexico wells, fields, engineering, geology, production, infrastructure, regulation and decommissioning from local data. Use for numerical reports, evidence checks, historical comparisons, survey spacing, spatial selection, seabed profiles and cross-sections. Returns text and structured data only.
+description: Research CX Gulf of Mexico wells, fields, engineering, geology, production, infrastructure, regulation and decommissioning from local data. Use for engineering reports and WAR events, BHP surveys, evidence checks, historical comparisons, Gulf grid statistics, spatial selection, survey spacing and seabed sections. Returns text and structured data only.
 ---
 
 # CX O&G Research
@@ -15,13 +15,13 @@ $script = Join-Path $skillRoot "scripts\cx_og_research.py"
 conda run -n cxstreamlit python $script <command...>
 ```
 
-Read the configured CX data directory directly. Engineering reports require its matching `app_ready` release. Some spatial queries use local geodatabases, coordinate grids and terrain rasters. Load those inputs only for the required calculations. No application installation or browser is needed.
+Read the configured CX data directory directly. Engineering reports require its matching `app_ready` release. Engineering Events, semantic WAR search and compiled reports use separate local publications. Some spatial queries use local geodatabases, coordinate grids and terrain rasters. Load those inputs only for the required calculations. No application installation or browser is needed.
 
 Global options precede the command. Use `--data-dir`, `--format json|markdown`, `--output`, `--sample-limit` or `--selection <file.json>`. JSON is the default. Use `<group> <action> -h` for syntax. Keep exact 12-digit APIs, including leading zeros. For carrying a complete well selection across reports, see [api-parity.md](references/api-parity.md).
 
 ## First-run data setup
 
-Run the requested query normally. A missing optional report or terrain source does not require reconfiguring the data folder. If the CLI reports that the data folder is
+Run the requested query normally. If only a report, index, event library or terrain source is missing, keep the current data folder and check the relevant reference. If the CLI reports that the data folder is
 not configured or unavailable:
 
 1. Ask the user: "Please provide the folder containing the CX Parquet files."
@@ -35,13 +35,15 @@ advanced override; never require the user to understand or configure it.
 
 ## Route
 
-- Discovery and evidence. Use `wells search|suggestions|filter-options` for well metadata. Search WAR remarks and attachment names with `evidence search|detail`. Exact evidence searches use whole words or phrases.
-- Known API: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
+- Discovery and evidence. Use `wells search|suggestions|filter-options` for well metadata. Search WAR remarks and attachment names with `evidence search|detail`. Exact searches use whole words or phrases. For related wording, use `evidence semantic` and verify candidates against `well war-record`. Read [regulatory.md](references/regulatory.md) for search, compiled WAR text and scan availability.
+- Known API: `well identity|summary|availability|data-coverage|relationships|ownership|lease-activity|production|trajectory|trajectory-analysis|wellbore|casing|casing-versions|casing-analysis|war|war-record|war-report|permits|files|applications|documents|timeline|timeline-detail|raw|dossier|batch`.
 - Fields and production. Use `fields list|wells|compare|trajectory-comparison` for well sets, `fields leases` for borehole links, and `fields lease-context` for Appendix A, active leases and fallback blocks. For selected series use `production compare` with repeated `--series-key`. See [production.md](references/production.md).
 - Engineering reports. Search by English or Chinese terms with `engineering list --query <term>`. Use `engineering describe <topic>` for published versions, columns, filters and units. Use `engineering <topic>`, `annual`, `series` or `suggestions`. Use `well pressure-control <api>` or `well logging-runs <api>` for one well. Read [engineering.md](references/engineering.md) for all 32 topics, comparisons and threshold rules.
-- Depth and geology. Use `well casing-at-depth`, `well evidence-depths`, `well geology`, `fields geology coverage|markers|flows`, `fields development-history` and `fields spacing`. See [geology.md](references/geology.md), [casing.md](references/casing.md) and [trajectory.md](references/trajectory.md).
+- Engineering Events. Use `events list` and `events describe <topic>` for published WAR extraction rules. Use `events query|statistics|diagnostics|detail` to trace counts and measurements to the report, review history and flags. Pin the release and review revision. See [events.md](references/events.md) for filters, exclusions and CSV export.
+- BHP surveys. Use `well raw <api> bhp_surveys --metric` and check each row’s units before comparing readings. Keep gauge and absolute pressure separate. See [engineering.md](references/engineering.md).
+- Depth and geology. Use `well evidence-depths <api> --md <feet>` and read `data.inspection` for overlapping records. Check casing separately with `well casing-at-depth`. Use `well geology`, `fields geology coverage|markers|flows`, `fields development-history` and `fields spacing`. See [geology.md](references/geology.md), [casing.md](references/casing.md) and [trajectory.md](references/trajectory.md).
 - Geography. Use `spatial distance|nearest|wells|tracks|terrain|point|profile|section|grid|track-seabed`. Read [spatial.md](references/spatial.md) for source availability, datum limits and input order.
-- Gulf analysis. Use `wells indicator-options|indicators|indicator-evidence` for filtered populations, distributions and source records. Use `history period|cumulative|compare|active` for dated events or snapshots. See [gulf.md](references/gulf.md) for examples and denominators.
+- Gulf analysis. Use `wells indicator-options|indicators|indicator-evidence` for filtered populations, distributions and source records. Use `history period|cumulative|compare|active|batch` for dated events or snapshots. Use `--grid-km` or `--heatmap` with indicators or history for numerical aggregates or weights. See [gulf.md](references/gulf.md) for examples and denominators.
 - Scanned documents. Use `scans list|search` by well, lease, segment, plan, company or series. See [regulatory.md](references/regulatory.md).
 - Infrastructure/regulatory: `platforms search|detail`; `pipelines search|detail`; `approvals search|options`; `flow <lease numbers...>` for reported production-flow associations.
 - Gulf-wide statistics: `dashboard [all|overview|wells|production|pipelines|platforms|applications|decommissioning]` returns numerical aggregates and definitions.
@@ -55,7 +57,7 @@ advanced override; never require the user to understand or configure it.
 - Use `well timeline` for chronology, then `well timeline-detail <api> <event-id>` for the exact source record, narrative, and linked sections behind any event. Do not stop at the timeline label when the user asks what happened.
 - Confirm fuzzy matches with exact identifiers. Preserve IDs, dates, units, counts, ordering, and source/link confidence.
 - Separate APD planned from WAR actual casing; production completion names from EOR IDs; current/terminated owners from inferred buyers/sellers.
-- Return scan and attachment metadata only. Identify scans by series and document ID together. Keep local PDF paths private.
+- Return scan and attachment metadata only. For the compiled text of one well’s activity reports use `well war-report <api>`. Identify scans by series and document ID together. Keep local PDF paths private.
 - Report numerical measurements, scalar WGS84 longitude and latitude, datums, coverage and source IDs. Distinguish the original reported coordinates from the converted WGS84 position. Return JSON, Markdown or prose. Never render a map or visualization or return GeoJSON or raw geometry.
 - Treat spacing and seabed crossings as screening estimates. Shared well sections can give zero separation. Pipeline crossings locate a route horizontally. They cannot establish pipeline elevation, contact or clearance.
 - Keep filed equipment ratings, planned tests and WAR test pressures separate. For high-angle logging, use in-interval stations and report survey coverage. For reused intervals, check the completion date, Atlas edition and match status.

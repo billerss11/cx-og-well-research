@@ -182,3 +182,22 @@ def test_profile_summary_keeps_signed_grade_source_seams_and_midpoint_gaps():
     assert section["valid_sample_count"] == 2
     assert {row["source"] for row in section["by_part_source"]} == {"gebco"}
     assert section["gaps"] == [{"part": 0, "start_distance_m": 0, "end_distance_m": 4.5}]
+
+
+def test_track_seabed_strict_excludes_estimated_datum(tmp_path, monkeypatch):
+    from spatial.terrain import Bathymetry
+    from spatial.wells import SpatialWells
+
+    def elevations(self, longitudes, latitudes, source):
+        return np.full(longitudes.shape, -30.48), np.full(longitudes.shape, 3, dtype=np.uint8)
+
+    track = {"msl_rkb_ft": 10, "msl_display_level": "estimated",
+             "stations": [(-92.0, 27.8, 0, 0), (-92.0, 27.8, 220, 220)]}
+    monkeypatch.setattr(Bathymetry, "grid", elevations)
+    monkeypatch.setattr(SpatialWells, "tracks", lambda self, apis: {"tracks": [track], "survey_version": "test"})
+    args = ("track-seabed", "608074008700", "--bounds", "-92.02", "27.78", "-91.98", "27.82", "--source", "gebco")
+    assert _query(tmp_path, *args)["data"]["crossing"]["md_ft"] == pytest.approx(110)
+    strict = _query(tmp_path, *args, "--strict")["data"]
+    assert strict["excluded_by_strict_filter"] and not strict["crossings"] and not strict["intervals"]
+    track["msl_display_level"] = "strict"
+    assert _query(tmp_path, *args, "--strict")["data"]["crossing"]["md_ft"] == pytest.approx(110)

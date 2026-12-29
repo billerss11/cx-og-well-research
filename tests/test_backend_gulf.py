@@ -50,6 +50,31 @@ def test_history_rows_and_aggregates_match_desktop(desktop, topic, period, cumul
             assert actual["summary"][event] == sum(point["event"] == event for point in expected["points"])
 
 
+@pytest.mark.parametrize(("topic", "periods", "cumulative"), [
+    ("production", ["2021-09", "2021-10"], False),
+    ("production", ["2020", "2021"], True),
+    ("platforms", ["2020", "2021"], True),
+])
+def test_history_batch_matches_desktop_and_aggregates_all_records(desktop, topic, periods, cumulative):
+    bounds = [-92, 27, -90, 28]
+    expected = post(desktop, "history/batch", topic=topic, periods=periods, bounds=bounds, cumulative=cumulative)
+    options = ["--cumulative"] if cumulative else []
+    actual = query("history", "batch", topic, *periods, "--bounds", *bounds, "--grid-km", 10,
+                   "--page-size", 20000, *options)
+    assert actual["coverage"] == expected["coverage"]
+    for actual_frame, expected_frame in zip(actual["frames"], expected["frames"], strict=True):
+        assert actual_frame["period"] == expected_frame["period"]
+        assert actual_frame["window"] == expected_frame["window"]
+        summary = actual_frame["summary"]
+        assert summary["record_count"] == expected_frame["summary"]["point_count"]
+        for key in ("oil_bbl", "gas_mcf", "water_bbl", "reporting_months", "reported_periods"):
+            assert summary[key] == expected_frame["summary"][key]
+        grid = actual_frame["grid"]
+        assert sum(cell["records"] for cell in grid["cells"]) == grid["records"] == summary["record_count"]
+        known = [cell["value"] for cell in grid["cells"] if cell["value"] is not None]
+        assert sum(known) == (summary["oil_bbl"] if topic == "production" else summary["record_count"])
+
+
 @pytest.mark.parametrize(("cutoff", "scenario"), [
     ("2020-07", "p50"),
     ("2021-10", "p50"),

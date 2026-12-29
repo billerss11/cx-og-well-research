@@ -15,6 +15,7 @@ from pathlib import Path
 import duckdb
 
 import well_research_indicator_sql as sql
+from well_research_bhp import comparable_bhp
 from well_research_sources import Sources
 from well_research_current import ResearchDataError
 
@@ -83,7 +84,7 @@ _NOTES = (
     "Workover counts cover linked WAR activity reports. One intervention can appear in several reports.",
     "Planned workover counts cover distinct APM applications by planned start date.",
     "The pressure metric uses the deepest usable TVD at the latest test date. If TVD is unavailable, it uses measured depth from a single identified completion and reservoir.",
-    "Bottomhole temperature values of 0 and 999 °F are excluded from the thematic metric.",
+    "Pressure and temperature metrics exclude survey readings flagged as suspect or unverified. The pressure metric uses absolute readings.",
     "Cost estimates are dated BSEE scenario values. Entries without a positive value in the selected scenario remain in the evidence.",
     "APM answers have no separate response date. They use the application submission date when present, then its status date.",
     "Gas dates describe a stated test date when available. Source report dates can refer to earlier tests.",
@@ -341,7 +342,7 @@ class GulfEngineeringRepository:
                 self.availability[name] = "unavailable"
         sources = {name: (path, stamp) for name, path in paths.items() if (stamp := _stamp(path)) is not None}
         version = hashlib.sha256(repr(tuple(sources.items())).encode()).hexdigest()[:20]
-        return f"gulf-engineering-v2-{version}", sources
+        return f"gulf-engineering-v3-{version}", sources
 
     @property
     def version(self) -> str:
@@ -382,7 +383,10 @@ class GulfEngineeringRepository:
         """)
         for name, (path, _) in sources.items():
             if name != "pipeline_manifest":
-                connection.read_parquet(str(path)).create_view(name)
+                source = connection.read_parquet(str(path))
+                if name == "df_bhp_survey":
+                    source = comparable_bhp(connection, source)
+                source.create_view(name)
 
     @staticmethod
     def _evidence_groups(connection: duckdb.DuckDBPyConnection, sources: dict, warnings: list[str]):

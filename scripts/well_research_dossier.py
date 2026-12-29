@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from well_research_bhp import bhp_source_units
 from well_research_config import *
 from well_research_core import *
 from well_research_casing import build_apd_casing, build_casing_comparison, build_war_casing
@@ -46,11 +47,13 @@ def build_dossier(
         bhp = bhp.drop_duplicates(
             subset=[
                 c
-                for c in ["BHTST_DATE", "BHTST_MD", "BHTST_TVD", "BHTST_PRESSURE", "BHTST_SI_PRSS", "BHTST_TEMP"]
+                for c in ["BHTST_DATE", "BHTST_MD", "BHTST_TVD", "BHTST_PRESSURE", "BHTST_SI_PRSS",
+                          "BHTST_TEMP", "SI_TIME", "REMARK"]
                 if c in bhp.columns
             ]
         )
 
+    bhp_sample = top_rows(bhp, None, limit)
     geomarkers = build_geomarkers(data_dir, sn_eors)
     perf = build_perforations(data_dir, sn_eors)
 
@@ -155,7 +158,8 @@ def build_dossier(
             "records": int(len(bhp)),
             "units": BHP_UNITS,
             "date_range": date_range(bhp, "BHTST_DATE"),
-            "sample": top_rows(bhp, None, limit),
+            "sample": bhp_sample,
+            "sample_units": [bhp_source_units(row) for row in bhp_sample],
         },
         "perforations": {
             "records": int(len(perf)),

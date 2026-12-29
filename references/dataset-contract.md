@@ -10,6 +10,8 @@ Base queries work with the Parquet files alone. Engineering queries read the pub
 
 For rankings, report requested alias, resolved column, direction, units, count, and sampled rows; inspect the leading API/asset before strong claims. Preserve scalar latitude/longitude columns and units. Map payloads, geometry, GeoJSON, rendered terrain layers and map-only coordinate systems are excluded.
 
+`tables rank bhp` orders the original reported numbers, including flagged readings. Inspect `sample_units` for each row in the ranking or table description. For comparisons of screened absolute pressures, use the [engineering reports](engineering.md).
+
 ## Numerical inputs
 
 Use the existing `cxstreamlit` environment. Query code and geology SQL ship with this skill. The skill reads data from the configured folder and never starts the desktop server. The numerical modules use DuckDB, PyArrow, NumPy, pandas, Pydantic 2, wellpathpy, PyProj, Shapely 2, Rasterio and Pyogrio. Asset attribute fallbacks can use Fiona. The CLI loads spatial libraries only for the relevant numerical commands.

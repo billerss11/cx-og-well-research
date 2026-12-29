@@ -13,6 +13,7 @@ import duckdb
 import pyarrow.parquet as pq
 from pyarrow import ArrowException
 
+from well_research_bhp import KPA_PER_PSI, METERS_PER_FOOT
 from well_research_current import ResearchDataError
 from well_research_engineering_catalog import (
     ANALYSES, ANNUAL_SERIES, ATLAS_EDITIONS, CURRENT_ATLAS_TOPICS, GEOLOGY_SOURCES,
@@ -36,10 +37,6 @@ OPERATORS = {
 
 # Numeric fields whose units cannot be read from their suffix.
 FIELD_UNITS = {
-    "pressure_at_depth_source": "source pressure unit",
-    "pressure_change_source": "source pressure unit", "prior_pressure_at_depth_source": "source pressure unit",
-    "shut_in_pressure_source": "source pressure unit", "shut_in_time_source": "source time unit",
-    "shut_in_bottomhole_pressure": "psi",
     "depth": "ft", "oil": "bbl", "gas": "Mcf", "cost": "USD", "mud_weight": "ppg",
 }
 UNIT_SUFFIXES = {
@@ -47,6 +44,25 @@ UNIT_SUFFIXES = {
     "_psia": "psia", "_psi": "psi", "_bbl": "bbl", "_mcf": "Mcf", "_ft": "ft",
     "_in": "in", "_ppg": "ppg", "_usd": "USD", "_deg": "degrees", "_pct": "%",
     "_hr": "h", "_hours": "h", "_days": "days", "_acres": "acres",
+}
+METRIC_PROPERTIES = {
+    **{
+        column: (column.removesuffix("_source") + "_kpa_abs", KPA_PER_PSI, "kPa(a)")
+        for column in ("pressure_at_depth_source", "prior_pressure_at_depth_source", "shut_in_pressure_source")
+    },
+    **{
+        column: (column.removesuffix("_psia") + "_kpa_abs", KPA_PER_PSI, "kPa(a)")
+        for column in ("pressure_a_psia", "pressure_b_psia")
+    },
+    **{
+        column: (column.removesuffix("_source").removesuffix("_psi") + "_kpa", KPA_PER_PSI, "kPa")
+        for column in ("pressure_change_source", "flowing_tubing_pressure", "shut_in_pressure",
+                       "casing_line_pressure", "gap_psi", "initial_pressure_psi",
+                       "prior_initial_pressure_psi", "current_initial_pressure_psi")
+    },
+    "initial_temperature_f": ("initial_temperature_c", 5 / 9, "°C"),
+    "pressure_gradient_psi_ft": ("pressure_gradient_kpa_m", KPA_PER_PSI / METERS_PER_FOOT, "kPa/m"),
+    "temperature_gradient_f_100ft": ("temperature_gradient_c_100m", 5 / 9 / METERS_PER_FOOT, "°C/100 m"),
 }
 
 
@@ -102,7 +118,14 @@ def _metric_rows(data):
     """Return only converted values, indexed to the unchanged source rows."""
     conversions = {}
     for column, kind in data["columns"].items():
-        if kind != "number" or column in {"pressure_gradient_psi_ft", "temperature_gradient_f_100ft"}:
+        if kind != "number":
+            continue
+        if column in METRIC_PROPERTIES:
+            name, factor, unit = METRIC_PROPERTIES[column]
+            spec = {"name": name, "factor": factor, "unit": unit}
+            if column == "initial_temperature_f":
+                spec["offset"] = -32 * factor
+            conversions[column] = spec
             continue
         key = column.removesuffix("_per_day")
         suffix = "/day" if key != column else ""
@@ -111,24 +134,24 @@ def _metric_rows(data):
         elif key.endswith("_mcf"):
             factor, unit = 28.316846592, "m³"
         elif key.endswith("_ft"):
-            factor, unit = 0.3048, "m"
+            factor, unit = METERS_PER_FOOT, "m"
         elif key.endswith("_acres"):
             factor, unit = 0.40468564224, "ha"
-        elif key in {"gap_psi", "prior_initial_pressure_psi", "current_initial_pressure_psi",
-                     "pressure_a_psia", "pressure_b_psia"}:
-            factor, unit = 6.894757293168, "kPa(a)" if key.endswith("_psia") else "kPa"
         elif key in {"cut_1a", "cut_1b", "cut_2a", "cut_2b"}:
             factor, unit = 100, "%"
         else:
             continue
-        target = {"m³": "m3", "m": "m", "ha": "ha", "kPa": "kpa", "kPa(a)": "kpa_abs", "%": "pct"}[unit]
+        target = {"m³": "m3", "m": "m", "ha": "ha", "%": "pct"}[unit]
         base = key if unit == "%" else key.rsplit("_", 1)[0]
         name = base + "_" + target + ("_per_day" if suffix else "")
         conversions[column] = {"name": name, "factor": factor, "unit": unit + suffix}
     rows = []
     for index, row in enumerate(data["rows"]):
-        values = {spec["name"]: float(row[column]) * spec["factor"] if row.get(column) is not None else None
-                  for column, spec in conversions.items()}
+        values = {
+            spec["name"]: float(row[column]) * spec["factor"] + spec.get("offset", 0)
+            if row.get(column) is not None else None
+            for column, spec in conversions.items()
+        }
         rows.append({"row_index": index, "values": values})
     return {"source_columns": conversions, "rows": rows}
 

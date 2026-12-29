@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import well_research_gulf_spatial as gulf_spatial
+
 
 Metric = Literal[
     "monthly_oil_bbl", "monthly_gas_mcf", "cumulative_oil_bbl", "cumulative_gas_mcf",
@@ -174,11 +176,12 @@ def _comparison(rows: list[dict]) -> dict:
     }
 
 
-def analyze_wells(rows: list[dict], options: GulfAnalysis, metrics: dict) -> tuple[list[dict], dict]:
+def analyze_wells(rows: list[dict], options: GulfAnalysis, metrics: dict, *, bhp_metric=False) -> tuple[list[dict], dict]:
+    names = _metric_bhp(metrics) if bhp_metric else {}
     data = {record["api_well_number"]: record for record in metrics["rows"]}
     if len(data) != len(metrics["rows"]):
         raise ValueError("The engineering results contain duplicate well identifiers")
-    metric = options.metric
+    metric = names.get(options.metric, options.metric)
     unit = _TERRAIN_UNITS.get(metric, metrics["units"].get(metric, ""))
     if metric in ("h2s_value", "co2_value"):
         unit = options.gas_unit or ("ppm" if metric == "h2s_value" else "%")
@@ -201,6 +204,27 @@ def analyze_wells(rows: list[dict], options: GulfAnalysis, metrics: dict) -> tup
         **_summarize(matched, metric in _CATEGORICAL),
     }
     return matched, summary
+
+
+def _metric_bhp(metrics):
+    from well_research_bhp import bhp_metric_values
+
+    names = {
+        "pressure_psi": "pressure_kpa_abs", "temperature_f": "temperature_c",
+        "pressure_test_depth_ft": "pressure_test_depth_m", "pressure_test_md_ft": "pressure_test_md_m",
+        "pressure_test_tvd_ft": "pressure_test_tvd_m",
+    }
+    source_units = {key: metrics["units"][key] for key in names}
+    metrics["units"] = dict(metrics["units"])
+    metrics["sources"] = dict(metrics["sources"])
+    for key, name in names.items():
+        metrics["units"][name] = {"psia": "kPa(a)", "°F": "°C", "ft": "m"}[source_units[key]]
+        if key in metrics["sources"]:
+            metrics["sources"][name] = metrics["sources"][key]
+    for row in metrics["rows"]:
+        values = bhp_metric_values(row, source_units)
+        row.update({name: values.get(key, {}).get("value") for key, name in names.items()})
+    return names
 
 
 def register(wells, api_type):
@@ -244,6 +268,10 @@ def register(wells, api_type):
         parser.add_argument("--sort", choices=["api", "asc", "desc"], default="api")
         parser.add_argument("--page", type=int, default=1)
         parser.add_argument("--page-size", type=int, default=25)
+        if action == "indicators":
+            parser.add_argument("--bhp-metric", action="store_true",
+                                help="Add screened kPa(a), °C and metric test depths. Summarize active BHP values in SI.")
+            gulf_spatial.register(parser)
 
 
 def _population(data_dir, args):
@@ -293,6 +321,7 @@ def run(args, data_dir, envelope):
         if min(args.page, args.page_size) < 1:
             raise ValueError("Page and page size must be positive")
         opts = GulfAnalysis(**{key: getattr(args, key) for key in GulfAnalysis.model_fields})
+        spatial = gulf_spatial.options(args, opts.metric) if args.action == "indicators" else None
         population, operation = _population(data_dir, args)
         if args.geometry == "trajectory":
             datasets.append("azimuth")
@@ -315,7 +344,7 @@ def run(args, data_dir, envelope):
                 row.update(sample)
         apis = [r["api"] for r in population]
         metrics = engine.metrics(apis, opts.cutoff_month, opts.scenario)
-        matched, data = analyze_wells(population, opts, metrics)
+        matched, data = analyze_wells(population, opts, metrics, bhp_metric=getattr(args, "bhp_metric", False))
         if operation:
             data["horizontal_operation"] = operation
         if args.segment:
@@ -336,6 +365,9 @@ def run(args, data_dir, envelope):
             known = [r for r in matched if r["metric_value"] is not None]
             known.sort(key=lambda r: r["metric_value"], reverse=args.sort == "desc")
             matched = known + [r for r in matched if r["metric_value"] is None]
+        if spatial:
+            spatial["metric"] = data["metric"]
+            data.update(gulf_spatial.summarize(matched, unit=data["unit"], **spatial))
         if args.action == "indicator-evidence":
             evidence = engine.evidence([r["api"] for r in matched], opts.cutoff_month, opts.scenario)
             if evidence["version"] != metrics["version"]:

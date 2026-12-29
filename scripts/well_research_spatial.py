@@ -106,6 +106,7 @@ def register(commands):
 
     crossing = actions.add_parser("track-seabed", help="Find numerical seabed crossings of a directional survey")
     crossing.add_argument("api", type=_api)
+    crossing.add_argument("--strict", action="store_true", help="Require a strict end-depth match for the MSL overlay.")
     _bounds(crossing, required=True)
     crossing.add_argument("--projection-bounds", type=float, nargs=4, metavar=("WEST", "SOUTH", "EAST", "NORTH"),
                           help="Use the desktop scene bounds for an exact tangent plane origin.")
@@ -226,15 +227,20 @@ def _track_crossings(wells, terrain, args):
     values = msl if msl is not None else native
     triangles, sources = terrain_triangles(plane, lon, lat, *values)
     track = tracks["tracks"][0] if tracks["tracks"] else {}
-    seabed = survey_seabed(track, plane, triangles, sources) if track else {"crossings": [], "intervals": []}
+    excluded = args.strict and track.get("msl_display_level") == "estimated"
+    seabed = (survey_seabed(track, plane, triangles, sources)
+              if track and not excluded else {"crossings": [], "intervals": []})
     crossings = seabed["crossings"]
     warnings = []
     if not track or track["msl_rkb_ft"] is None:
         warnings.append("The selected survey has no supported nominal MSL datum.")
+    if excluded:
+        warnings.append("Strict end-depth screening excludes this estimated MSL reference.")
     if not len(triangles):
         warnings.append("No compatible terrain faces in the requested extent.")
     return {
         "api": args.api, "survey_version": tracks["survey_version"], "vertical_reference": "MSL",
+        "excluded_by_strict_filter": excluded,
         "msl_status": track.get("msl_status"), "msl_display_level": track.get("msl_display_level"),
         "msl_rkb_ft": track.get("msl_rkb_ft"), "station_count": len(track.get("stations", ())),
         "grid_size": 97, "terrain_face_count": len(triangles),
@@ -263,7 +269,7 @@ def run(args, data_dir, envelope):
         "points", "longitude", "latitude", "source", "scope", "platform_scope", "pipeline_status",
         "pipeline_product", "pipeline_company", "bounds", "center", "radius_m", "geometry", "code",
         "apis", "wellhead_api", "corridor_m", "segment", "original", "spacing_m", "width_m", "size",
-        "api", "projection_bounds",
+        "api", "projection_bounds", "strict",
     } and value is not None}
     terrain = None
     pipelines = platforms = None
@@ -387,7 +393,7 @@ def run(args, data_dir, envelope):
         if not data["profile"]["section_summary"]["valid_sample_count"]:
             warnings.append("No MSL-compatible terrain samples cover the section.")
         warnings.append("A pipeline crossing gives horizontal position and chainage only. Pipeline elevation and clearance are unknown.")
-    if action == "track-seabed" and data["crossing"] is None:
+    if action == "track-seabed" and data["crossing"] is None and not data["excluded_by_strict_filter"]:
         warnings.append("A null crossing may reflect missing survey or terrain coverage within the requested extent.")
 
     result = envelope(

@@ -4,7 +4,7 @@ Successful JSON keys: `schema_version`, `command`, `query`, `data`, `provenance`
 
 Exit codes: `0` success/empty search; `1` unexpected failure; `2` invalid input; `3` required data unavailable.
 
-Answer with the result first, then material limits. Preserve IDs, dates, units, counts, ordering, provenance, warnings, and scalar latitude/longitude fields. Say “no matching records” only with available required data; otherwise say coverage is partial. Confirm fuzzy IDs. Keep APD/WAR casing, production/EOR completion IDs, ownership/legal-party claims, and exact/unresolved links distinct. Return document metadata only, not local document paths. Exclude rendered maps, geometry, GeoJSON, rendered terrain layers and map-only coordinate systems.
+Answer with the result first, then material limits. Preserve IDs, dates, units, counts, ordering, provenance, warnings, and scalar latitude/longitude fields. Say “no matching records” only with available required data; otherwise say coverage is partial. Confirm fuzzy IDs. Keep APD/WAR casing, production/EOR completion IDs, ownership/legal-party claims, and exact/unresolved links distinct. For scans and attachments, return metadata and keep local paths private. WAR evidence can include full activity text. Exclude rendered maps, geometry, GeoJSON, rendered terrain layers and map-only coordinate systems.
 
 Base conclusions on complete relevant records, not just a preview. Explicitly label the time window, denominator, population, and reported versus calculated values. Keep unknown/null distinct from zero. Source coverage reports availability; it does not certify accuracy or establish legal liability. A missing published relationship does not prove that no real-world relationship exists.
 
@@ -17,3 +17,5 @@ Use `--page-size` for paginated/history rows and `--sample-limit` for samples. P
 ```powershell
 conda run -n cxstreamlit python $script --output <result.json> <command...>
 ```
+
+Check the exit code before reading a saved result. An event, WAR or scan command can report a data error on standard output before it writes a result. Save research results separately from event, WAR and scan publications.

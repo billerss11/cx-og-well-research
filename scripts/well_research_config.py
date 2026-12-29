@@ -1,7 +1,13 @@
 """Dataset contracts, units, aliases, and research presets."""
 
+from well_research_bhp import BHP_UNITS, WELLBORE_FIELDS
+
 
 DEFAULT_MD_SPACING_FT = 10.0
+BHP_TABLE_UNITS = {
+    field: f"{unit} by default, see sample_units" if field in WELLBORE_FIELDS else unit
+    for field, unit in BHP_UNITS.items()
+}
 
 
 FAMILY_CONTRACTS = {
@@ -171,7 +177,7 @@ DATASET_CATALOG = {
         required=True,
     ),
     "directional_surveys": _dataset("df_directional_surveys.parquet", "trajectory"),
-    "bhp": _dataset("df_bhp_survey.parquet", "wellbore"),
+    "bhp": _dataset("df_bhp_survey.parquet", "wellbore") | {"units": BHP_TABLE_UNITS},
     "well_potential_tests": _dataset("df_well_potential_tests.parquet", "wellbore"),
     "api_changes": _dataset("df_api_changes.parquet", "wellbore"),
     "api_well_completions": _dataset("df_api_well_completions.parquet", "wellbore"),
@@ -532,15 +538,6 @@ CASING_UNITS = {
     "max_depth_ft": "ft",
 }
 
-BHP_UNITS = {
-    "BHTST_MD": "ft",
-    "BHTST_TVD": "ft",
-    "BHTST_PRESSURE": "psi",
-    "BHTST_SI_PRSS": "psi",
-    "BHTST_TEMP": "degF",
-    "SI_TIME": "hr",
-}
-
 EOR_INTERVAL_UNITS = {
     "TOP_MD": "ft",
     "PERF_TOP_MD": "ft",
@@ -596,7 +593,7 @@ TABLE_UNITS = {
     "points": TRAJECTORY_UNITS,
     "azimuth": AZIMUTH_DLS_UNITS,
     "wellpath_metrics": WELLPATH_METRICS_UNITS,
-    "bhp": BHP_UNITS,
+    "bhp": BHP_TABLE_UNITS,
     "eor_geomarkers": EOR_INTERVAL_UNITS,
     "eor_perf": EOR_INTERVAL_UNITS,
     "apd_casing_intervals": CASING_UNITS,

@@ -7,6 +7,7 @@ from typing import Any, Iterable
 
 import pandas as pd
 
+from well_research_bhp import BHP_UNITS, WELLBORE_FIELDS, bhp_source_units
 from well_research_config import DATASETS
 from well_research_core import (
     duckdb_df,
@@ -742,6 +743,8 @@ def well_wellbore(data_dir: Path, api: str) -> dict[str, Any]:
                 params,
             )
         )
+        for row in groups["bhp_surveys"]:
+            row["source_units"] = bhp_source_units(row)
     else:
         groups["bhp_surveys"] = None
 
@@ -883,10 +886,7 @@ def well_wellbore(data_dir: Path, api: str) -> dict[str, Any]:
             "perforation_bottom_tvd_ft": "ft",
             "interval_top_md_ft": "ft",
             "interval_bottom_md_ft": "ft",
-            "shut_in_time_source": "hr",
-            "temperature_source": "degF",
-            "shut_in_pressure_source": "psi",
-            "pressure_source": "psi",
+            **{alias: BHP_UNITS[field] for field, alias in WELLBORE_FIELDS.items()},
         },
         "source_datasets": _source_status(data_dir, WELLBORE_SOURCE_DATASETS),
         "warnings": list(dict.fromkeys(warnings)),

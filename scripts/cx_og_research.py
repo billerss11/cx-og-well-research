@@ -48,6 +48,8 @@ from well_research_current import (
 from well_research_decom import build_decom_research
 from well_research_decom_queries import asset_detail, authority_detail, authority_search
 import well_research_engineering as engineering
+import well_research_events as events
+import well_research_war as war
 import well_research_geology as geology
 import well_research_history as history
 import well_research_depth as depth
@@ -222,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     flow_parser.add_argument("lease_numbers", nargs="+")
 
     engineering.register(commands)
+    events.register(commands, depth.exact_api)
     history.register(commands, depth.exact_api)
     spatial.register(commands)
     scans.register(commands)
@@ -302,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
     raw = well_commands.add_parser("raw")
     raw.add_argument("api_well_number", type=_api)
     raw.add_argument("dataset", choices=sorted(RAW_DATASETS))
+    raw.add_argument("--metric", action="store_true", help="Include metric equivalents for BHP surveys.")
     raw.add_argument("--page", type=_bounded_int(1, 1_000_000), default=1)
     raw.add_argument("--page-size", type=_bounded_int(1, 100), default=25)
     batch = well_commands.add_parser("batch")
@@ -397,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fields = commands.add_parser("fields")
     fields_commands = fields.add_subparsers(dest="action", required=True)
+    war.register(evidence_commands, well_commands, depth.exact_api)
     engineering.register_well(well_commands)
     depth.register(well_commands, fields_commands)
     evidence_depths.register(well_commands)
@@ -598,7 +603,8 @@ def _envelope(
         "schema_version": SCHEMA_VERSION,
         "command": command,
         "query": to_jsonable(query),
-        "data": to_jsonable(_strip_map_data(data)),
+        # Typed event values may use ordinary field names like "shape". They contain no spatial payloads.
+        "data": to_jsonable(data if command.startswith("events.") else _strip_map_data(data)),
         "provenance": provenance(
             datasets,
             source_family,
@@ -649,6 +655,7 @@ def _dossier_datasets(sections: list[str] | None) -> list[str]:
         "production": {"production", "boreholes"},
         "trajectory": {"boreholes", "points", "azimuth", "wellpath_metrics"},
         "azimuth_dls": {"azimuth"},
+        "bhp_survey": {"bhp"},
         "wellpath_metrics": {"wellpath_metrics"},
         "casing": {
             "apd_main",
@@ -788,6 +795,7 @@ def _use_selection(args, command):
         elif command == "spatial.wells":
             attr = "apis"
         elif (command in {"fields.spacing", "fields.development-history", "wells.indicators", "wells.indicator-evidence"}
+              or command in {"events.query", "events.statistics", "events.diagnostics", "events.export"}
               or args.group == "history"
               or args.group == "engineering" and args.action not in {"list", "options", "describe", "suggestions"}):
             attr = "api"
@@ -863,6 +871,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         )
         return result, 0 if data["ok"] else 3
 
+    if args.group == "events":
+        return events.run(args, data_dir, _envelope)
     if args.group == "spatial":
         return spatial.run(args, data_dir, _envelope)
     if args.group == "scans":
@@ -996,6 +1006,9 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             warnings=warnings,
         ), 0
 
+    if command in {"evidence.semantic", "well.war-report"}:
+        return war.run(args, data_dir, _envelope)
+
     if command == "evidence.search":
         query_text = args.query or ""
         if args.incident:
@@ -1122,6 +1135,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir,
             args.api_well_number,
             args.dataset,
+            metric=args.metric,
             page=args.page,
             page_size=args.page_size,
         )
@@ -1134,6 +1148,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir=data_dir,
             datasets=[key],
             source_family=DATASET_CATALOG[key]["family"],
+            units=data.get("units"),
             join_identifier="API well number or normalized source relationship",
             warnings=warnings,
         ), 0
@@ -1432,6 +1447,9 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             join_identifier="API_WELL_NUMBER and selected casing record version",
         ), 0
 
+    if command in {"well.war", "well.war-record"} and args.output:
+        if args.output.resolve().is_relative_to((data_dir.parent / "files" / "war_documents").resolve()):
+            raise ValueError("Save the result outside the compiled WAR directory.")
     if command == "well.war":
         data = well_war_page(
             data_dir,
@@ -2124,6 +2142,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             datasets=[key],
             source_family=DATASET_CATALOG[key]["family"],
             join_identifier="Dataset-specific",
+            warnings=data.get("warnings"),
         ), 0
 
     raise ValueError(f"Unsupported command: {command}")
@@ -2169,9 +2188,13 @@ def emit(result: dict[str, Any], output_format: str, output: Path | None) -> Non
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    # A missing dataset or selection can fail before the publication output guards run.
+    protected = args.group in {"events", "scans"} or getattr(args, "action", None) in {
+        "war", "war-record", "war-report", "semantic",
+    }
     try:
         result, status = run(args)
-        emit(result, args.format, args.output)
+        emit(result, args.format, None if protected and status else args.output)
         return status
     except (ResearchDataError, FileNotFoundError, ModuleNotFoundError) as error:
         emit(
@@ -2185,7 +2208,7 @@ def main() -> int:
                 "warnings": [str(error)],
             },
             args.format,
-            args.output,
+            None if protected else args.output,
         )
         return 3
     except ValueError as error:

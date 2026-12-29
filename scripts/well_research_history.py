@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_left, bisect_right
 from calendar import monthrange
 from datetime import date
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Literal, get_args
 
 import duckdb
 
+import well_research_gulf_spatial as gulf_spatial
 from well_research_sources import Sources
 from well_research_current import ResearchDataError
 from well_research_msl import check_map_coordinates
@@ -20,11 +24,13 @@ from well_research_production_queries import MONTHLY_VOLUME_SUMS
 Bounds = tuple[float, float, float, float]
 CANONICAL_API_WELL_NUMBER_PATTERN = r"^[0-9]{12}$"
 HistoryTopic = Literal["drilling", "production", "platforms", "subsea", "temporary", "permanent"]
+HISTORY_BATCH_LIMIT = 12
 
 _BOREHOLES = "df_boreholes.parquet"
 _PRODUCTION = "df_gom_production.parquet"
 _EOR = "df_eor_mv_eor_mainquery.parquet"
-_VOLUMES = ("oil_bbl", "gas_mcf", "water_bbl")
+_VOLUMES = tuple(gulf_spatial.PRODUCTS)
+_EOR_TOPICS = ("subsea", "temporary", "permanent")
 _WORLD: Bounds = (-180, -90, 180, 90)
 _SOURCES = {
     "drilling": (
@@ -82,15 +88,16 @@ _PRODUCTION_FRAME = f"""
         WHERE p."Production Date"::DATE BETWEEN ? AND ?
         GROUP BY w.id, month
     ), totals AS (
-        SELECT id, sum(oil_bbl) AS oil_bbl, sum(gas_mcf) AS gas_mcf, sum(water_bbl) AS water_bbl,
+        SELECT id, {{bucket}} AS bucket, sum(oil_bbl) AS oil_bbl, sum(gas_mcf) AS gas_mcf,
+            sum(water_bbl) AS water_bbl,
             count(*) AS reporting_months, strftime(max(month), '%Y-%m') AS last_reported_month,
             {{reported_periods}} AS reported_periods
-        FROM monthly GROUP BY id
+        FROM monthly GROUP BY id, bucket
     )
-    SELECT w.id, w.label, w.longitude, w.latitude, t.oil_bbl, t.gas_mcf, t.water_bbl,
+    SELECT t.bucket, w.id, w.label, w.longitude, w.latitude, t.oil_bbl, t.gas_mcf, t.water_bbl,
         t.reporting_months, t.last_reported_month, t.reported_periods
     FROM totals t JOIN selected w USING (id)
-    ORDER BY w.id
+    ORDER BY t.bucket, w.id
 """
 
 
@@ -130,6 +137,52 @@ def _event_point(id_: str, label: str, longitude: float, latitude: float, event:
 
 def _coverage(first: date | None, last: date | None) -> dict:
     return {"start": first.isoformat() if first else None, "end": last.isoformat() if last else None}
+
+
+def _summary(topic, points, cumulative):
+    summary = {"record_count": len(points), **dict.fromkeys((*_VOLUMES, "reporting_months", "reported_periods"))}
+    if topic == "production":
+        if not cumulative:
+            periods = sorted({month for point in points for month in point["reported_periods"]})
+            summary.update(reporting_months=len(periods), reported_periods=periods)
+        for volume in _VOLUMES:
+            known = [point[volume] for point in points if point[volume] is not None]
+            summary[volume] = sum(known) if known else None
+    if topic == "platforms":
+        for event in ("platform_installation", "platform_removal"):
+            summary[event] = sum(row["event"] == event for row in points)
+    return summary
+
+
+def _production_point(row, cumulative):
+    _, id_, label, longitude, latitude, oil, gas, water, count, latest, months = row
+    return {
+        "id": id_, "label": label, "longitude": longitude, "latitude": latitude,
+        "event": "production", "event_date": None, "oil_bbl": oil, "gas_mcf": gas, "water_bbl": water,
+        "reporting_months": count, "reported_periods": months,
+        **({"last_reported_month": latest} if cumulative else {}),
+    }
+
+
+def _production_frames(rows, windows, cumulative):
+    buckets = {bucket: list(group) for bucket, group in groupby(rows, key=itemgetter(0))}
+    running = {}
+    for start, _ in windows:
+        points = [_production_point(row, cumulative) for row in buckets.get(start, [])]
+        if cumulative:
+            for point in points:
+                api = point["id"]
+                previous = running.get(api)
+                if previous:
+                    for volume in _VOLUMES:
+                        if point[volume] is None:
+                            point[volume] = previous[volume]
+                        elif previous[volume] is not None:
+                            point[volume] += previous[volume]
+                    point["reporting_months"] += previous["reporting_months"]
+                running[api] = point
+            points = [running[api] for api in sorted(running)]
+        yield points
 
 
 def _event_evidence(topic: HistoryTopic, has_eor: bool) -> tuple[str, str]:
@@ -187,7 +240,7 @@ class GulfHistoryRepository:
         names = [_BOREHOLES]
         if topic == "production":
             names.append(_PRODUCTION)
-        elif topic in ("subsea", "temporary", "permanent"):
+        elif topic in _EOR_TOPICS:
             names.append(_EOR)
         return tuple(_stamp(self._directory / name) for name in names)
 
@@ -221,24 +274,24 @@ class GulfHistoryRepository:
         points.sort(key=lambda point: (point["event_date"], point["id"], point["event"]))
         return points, _coverage(min(all_dates, default=None), max(all_dates, default=None))
 
-    def _well_frame(
-        self, topic: HistoryTopic, start: date, end: date, bounds: Bounds, has_eor: bool, cumulative: bool,
-    ) -> tuple[list[dict], dict]:
+    def _borehole_view(self, connection):
         boreholes = self._directory / _BOREHOLES
         check_map_coordinates(boreholes)
+        headers = connection.read_parquet(str(boreholes))
+        if self.args.field:
+            connection.execute("SET VARIABLE selected_field = ?", [self.args.field])
+            headers = headers.filter("upper(trim(FIELD)) = getvariable('selected_field')")
+        if self.args.api:
+            connection.execute("SET VARIABLE apis = ?", [self.args.api])
+            headers = headers.filter("list_contains(getvariable('apis'), API_WELL_NUMBER)")
+        headers.create_view("boreholes")
+
+    def _well_events(
+        self, topic: HistoryTopic, start: date, end: date, bounds: Bounds, has_eor: bool,
+    ) -> tuple[list[dict], dict]:
         west, south, east, north = bounds
-        arguments = [CANONICAL_API_WELL_NUMBER_PATTERN, west, east, south, north, start, end]
         with duckdb.connect() as connection:
-            headers = connection.read_parquet(str(boreholes))
-            if self.args.field:
-                connection.execute("SET VARIABLE selected_field = ?", [self.args.field])
-                headers = headers.filter("upper(trim(FIELD)) = getvariable('selected_field')")
-            if self.args.api:
-                connection.execute("SET VARIABLE apis = ?", [self.args.api])
-                headers = headers.filter("list_contains(getvariable('apis'), API_WELL_NUMBER)")
-            headers.create_view("boreholes")
-            if topic == "production":
-                return self._production_frame(connection, arguments, cumulative)
+            self._borehole_view(connection)
             if topic == "subsea" and not has_eor:
                 return [], _coverage(None, None)
             if has_eor:
@@ -256,67 +309,90 @@ class GulfHistoryRepository:
                 FROM evidence JOIN wells USING (id)
                 WHERE {_IN_BOUNDS} AND event_date BETWEEN ? AND ?
                 ORDER BY event_date, id
-                """, arguments).fetchall()
+                """, [CANONICAL_API_WELL_NUMBER_PATTERN, west, east, south, north, start, end]).fetchall()
         return [_event_point(*row[:4], event, row[4]) for row in rows], _coverage(first, last)
 
-    def _production_frame(
-        self, connection: duckdb.DuckDBPyConnection, arguments: list, cumulative: bool,
-    ) -> tuple[list[dict], dict]:
+    def _production_rows(self, start, end, bounds, cumulative, grain=None):
         path = self._directory / _PRODUCTION
         if not path.is_file():
             raise FileNotFoundError(f"{_PRODUCTION} is unavailable.")
-        connection.read_parquet(str(path)).create_view("production")
-        first, last = connection.execute("""
-            SELECT date_trunc('month', min("Production Date"))::DATE, last_day(max("Production Date"))
-            FROM production WHERE isfinite("Production Date")
-            """).fetchone()
+        west, south, east, north = bounds
+        parameters = [CANONICAL_API_WELL_NUMBER_PATTERN, west, east, south, north,
+                      date.min if cumulative else start, end]
+        bucket = "NULL::DATE" if grain is None else f"date_trunc('{grain}', month)::DATE"
+        if grain and cumulative:
+            # Fold the earlier well-months into the opening balance for the first period.
+            bucket = f"greatest({bucket}, ?::DATE)"
+            parameters.append(start)
         periods = "NULL" if cumulative else "list(strftime(month, '%Y-%m') ORDER BY month)"
-        rows = connection.execute(_PRODUCTION_FRAME.format(reported_periods=periods), arguments).fetchall()
-        points = [{
-            "id": id_, "label": label, "longitude": longitude, "latitude": latitude,
-            "event": "production", "event_date": None, "oil_bbl": oil, "gas_mcf": gas, "water_bbl": water,
-            "reporting_months": count, "reported_periods": months,
-            **({"last_reported_month": latest} if cumulative else {}),
-        } for id_, label, longitude, latitude, oil, gas, water, count, latest, months in rows]
-        return points, _coverage(first, last)
+        with duckdb.connect() as connection:
+            self._borehole_view(connection)
+            connection.read_parquet(str(path)).create_view("production")
+            first, last = connection.execute("""
+                SELECT date_trunc('month', min("Production Date"))::DATE, last_day(max("Production Date"))
+                FROM production WHERE isfinite("Production Date")
+                """).fetchone()
+            rows = connection.execute(
+                _PRODUCTION_FRAME.format(bucket=bucket, reported_periods=periods), parameters,
+            ).fetchall()
+        return rows, _coverage(first, last)
+
+    def _events(self, topic, start, end, bounds, before):
+        if topic == "platforms":
+            return self._platform_frame(start, end, bounds)
+        return self._well_events(topic, start, end, bounds, topic in _EOR_TOPICS and before[-1] is not None)
+
+    def _metadata(self, topic, bounds, cumulative, before, coverage):
+        if before != self._snapshot(topic):
+            raise GulfHistoryVersionChanged("History sources changed during this request. Retry the query.")
+        name, detail = _SOURCES[topic]
+        eor_missing = topic in _EOR_TOPICS and before[-1] is None
+        if eor_missing:
+            name = "BSEE Borehole register" if topic != "subsea" else name
+            detail += " End of Operations Reports are unavailable in the current publication."
+        signature = hashlib.sha256(repr((topic, before)).encode()).hexdigest()[:20]
+        return {
+            "topic": topic, "bounds": bounds, **({"cumulative": True} if cumulative else {}),
+            "source": {"name": name, "detail": detail, "eor_missing": eor_missing}, "coverage": coverage,
+            "version": f"gulf-history-v1-{signature}",
+        }
 
     def frame(self, topic: HistoryTopic, period: str, bounds: Bounds | None = None, cumulative: bool = False) -> dict:
         start, end = _period_window(period)
-        first_day = date.min if cumulative else start
         before = self._snapshot(topic)
-        name, detail = _SOURCES[topic]
-        eor_missing = False
-        if topic == "platforms":
-            points, coverage = self._platform_frame(first_day, end, bounds or _WORLD)
-        else:
-            is_eor_topic = topic in ("subsea", "temporary", "permanent")
-            has_eor = is_eor_topic and before[-1] is not None
-            points, coverage = self._well_frame(topic, first_day, end, bounds or _WORLD, has_eor, cumulative)
-            if is_eor_topic and not has_eor:
-                eor_missing = True
-                name = "BSEE Borehole register" if topic != "subsea" else name
-                detail += " End of Operations Reports are unavailable in the current publication."
-        if before != self._snapshot(topic):
-            raise GulfHistoryVersionChanged("History sources changed during this request. Reload the frame.")
-
-        summary = {"record_count": len(points), **dict.fromkeys((*_VOLUMES, "reporting_months", "reported_periods"))}
         if topic == "production":
-            if not cumulative:
-                periods = sorted({month for point in points for month in point["reported_periods"]})
-                summary.update(reporting_months=len(periods), reported_periods=periods)
-            for volume in _VOLUMES:
-                known = [point[volume] for point in points if point[volume] is not None]
-                summary[volume] = sum(known) if known else None
-        if topic == "platforms":
-            for event in ("platform_installation", "platform_removal"):
-                summary[event] = sum(row["event"] == event for row in points)
-        signature = hashlib.sha256(repr((topic, before)).encode()).hexdigest()[:20]
-        return {
-            "topic": topic, "period": period, "window": _coverage(start, end), "bounds": bounds,
-            **({"cumulative": True} if cumulative else {}),
-            "source": {"name": name, "detail": detail, "eor_missing": eor_missing}, "coverage": coverage,
-            "summary": summary, "rows": points, "version": f"gulf-history-v1-{signature}",
-        }
+            rows, coverage = self._production_rows(start, end, bounds or _WORLD, cumulative)
+            points = [_production_point(row, cumulative) for row in rows]
+        else:
+            points, coverage = self._events(topic, date.min if cumulative else start, end, bounds or _WORLD, before)
+        return {**self._metadata(topic, bounds, cumulative, before, coverage), "period": period,
+                "window": _coverage(start, end), "summary": _summary(topic, points, cumulative), "rows": points}
+
+    def batch(self, topic, periods, bounds, cumulative):
+        if not periods or len(periods) > HISTORY_BATCH_LIMIT:
+            raise ValueError(f"Request between 1 and {HISTORY_BATCH_LIMIT} periods")
+        windows = [_period_window(period) for period in periods]
+        monthly = len(periods[0]) == 7
+        if not monthly and len(periods) > 4:
+            raise ValueError("Request up to 4 annual periods")
+        if any(len(period) != len(periods[0]) for period in periods) or any(
+            earlier[1].toordinal() + 1 != later[0].toordinal() for earlier, later in zip(windows, windows[1:])
+        ):
+            raise ValueError("Batch periods must be consecutive and use the same granularity")
+        start, end = windows[0][0], windows[-1][1]
+        before = self._snapshot(topic)
+        if topic == "production":
+            rows, coverage = self._production_rows(start, end, bounds or _WORLD, cumulative, "month" if monthly else "year")
+            frames = _production_frames(rows, windows, cumulative)
+        else:
+            events, coverage = self._events(topic, date.min if cumulative else start, end, bounds or _WORLD, before)
+            dates = [row["event_date"] for row in events]
+            frames = (events[0 if cumulative else bisect_left(dates, first.isoformat()):bisect_right(dates, last.isoformat())]
+                      for first, last in windows)
+        metadata = self._metadata(topic, bounds, cumulative, before, coverage)
+        return metadata, ({"period": period, "window": _coverage(*window),
+                           "summary": _summary(topic, points, cumulative), "rows": points}
+                          for period, window, points in zip(periods, windows, frames, strict=True))
 
 
     def active(self, period, bounds, layer):
@@ -405,13 +481,17 @@ def register(commands, api_type):
     parser = commands.add_parser("history", help="Gulf events, monthly reports, active counts and period comparisons.")
     actions = parser.add_subparsers(dest="action", required=True)
     topics = (*get_args(HistoryTopic), "active")
-    for action in ("period", "compare", "active", "cumulative"):
+    for action in ("period", "compare", "active", "cumulative", "batch"):
         sub = actions.add_parser(action)
         if action == "active":
             sub.set_defaults(topic="active")
         else:
             sub.add_argument("topic", choices=topics if action == "compare" else topics[:-1])
-        sub.add_argument("period", help="YYYY or YYYY-MM")
+        if action == "batch":
+            sub.add_argument("periods", nargs="+", help="Consecutive YYYY or YYYY-MM periods, oldest first")
+            sub.add_argument("--cumulative", action="store_true", help="Include all available records through each period")
+        else:
+            sub.add_argument("period", help="YYYY or YYYY-MM")
         if action == "compare":
             sub.add_argument("to_period")
         sub.add_argument("--field", type=str.upper, help="Exact registered field code")
@@ -420,6 +500,10 @@ def register(commands, api_type):
         sub.add_argument("--layer", choices=("both", "wells", "platforms"), default="both", help="Active snapshots only")
         sub.add_argument("--page", type=int, default=1)
         sub.add_argument("--page-size", type=int, default=50)
+        if action != "compare":
+            gulf_spatial.register(sub, history=True)
+            if action != "active":
+                sub.add_argument("--product", choices=gulf_spatial.PRODUCTS, help="Production metric (default oil_bbl)")
 
 
 def run(args, data_dir, envelope):
@@ -436,8 +520,24 @@ def run(args, data_dir, envelope):
         raise ValueError("An API list selects wells only")
     if args.layer != "both" and topic != "active":
         raise ValueError("--layer applies to active only")
+    product = getattr(args, "product", None)
+    if product and (topic != "production" or not (args.grid_km or args.heatmap)):
+        raise ValueError("--product applies to production grids and heatmaps only")
+    metric = (product or "oil_bbl") if topic == "production" else "records"
+    spatial = None if args.action == "compare" else gulf_spatial.options(args, metric, history=True)
+    cumulative = args.action == "cumulative" or getattr(args, "cumulative", False)
     reader = GulfHistoryRepository(data_dir, args)
     warnings = []
+
+    def check_source(metadata):
+        if metadata["source"]["eor_missing"]:
+            if topic == "subsea":
+                raise ResearchDataError("EOR source unavailable for subsea completion history")
+            warnings.append(metadata["source"]["detail"])
+
+    def check_period(frame, coverage):
+        if topic == "production" and (coverage["end"] or "") < frame["window"]["end"]:
+            warnings.append(f"{frame['period']} extends beyond published production coverage.")
 
     def fetch(period):
         if topic == "active":
@@ -447,26 +547,38 @@ def run(args, data_dir, envelope):
             if args.layer != "platforms" and snapshot["summary"]["reporting_wells"] == 0:
                 warnings.append(f"No monthly reports in the selected population for {snapshot['month']}.")
             return snapshot
-        frame = reader.frame(topic, period, args.bounds, args.action == "cumulative")
-        if topic == "subsea" and frame["source"]["eor_missing"]:
-            raise ResearchDataError("EOR source unavailable for subsea completion history")
-        if frame["source"]["eor_missing"]:
-            warnings.append(frame["source"]["detail"])
-        if topic == "production" and (frame["coverage"]["end"] or "") < frame["window"]["end"]:
-            warnings.append(f"{period} extends beyond published production coverage.")
+        frame = reader.frame(topic, period, args.bounds, cumulative)
+        check_source(frame)
+        check_period(frame, frame["coverage"])
         return frame
 
-    data = fetch(args.period)
-    if args.action == "compare":
-        if args.period == args.to_period:
-            raise ValueError("Choose two different periods")
-        other = fetch(args.to_period)
-        if data.get("version") != other.get("version"):
-            raise ResearchDataError("History inputs changed between the two periods")
-        data = compare(data, other)
-    start = (args.page - 1) * args.page_size
-    data.update(total_count=len(data["rows"]), rows=data["rows"][start:start+args.page_size],
-                page=args.page, page_size=args.page_size)
+    def prepare(frame):
+        if spatial:
+            volume_scale = 120 if cumulative else 12 if len(frame["period"]) == 4 else 1
+            frame.update(gulf_spatial.summarize(frame["rows"], unit=gulf_spatial.PRODUCTS.get(metric, ""),
+                                                value_key=metric, volume_scale=volume_scale, **spatial))
+        start = (args.page - 1) * args.page_size
+        frame.update(total_count=len(frame["rows"]), rows=frame["rows"][start:start + args.page_size],
+                     page=args.page, page_size=args.page_size)
+        return frame
+
+    if args.action == "batch":
+        data, frames = reader.batch(topic, args.periods, args.bounds, cumulative)
+        check_source(data)
+        data["frames"] = []
+        for frame in frames:
+            check_period(frame, data["coverage"])
+            data["frames"].append(prepare(frame))
+    else:
+        data = fetch(args.period)
+        if args.action == "compare":
+            if args.period == args.to_period:
+                raise ValueError("Choose two different periods")
+            other = fetch(args.to_period)
+            if data.get("version") != other.get("version"):
+                raise ResearchDataError("History inputs changed between the two periods")
+            data = compare(data, other)
+        prepare(data)
     keys = [] if topic == "platforms" or args.layer == "platforms" else ["boreholes"]
     if topic in ("active", "production") and keys:
         keys.append("production")

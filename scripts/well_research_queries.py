@@ -19,6 +19,7 @@ from well_research_config import DEFAULT_MD_SPACING_FT
 from well_research_core import dataset_columns, duckdb_df, parquet_path, parquet_sql, top_rows
 from well_research_current import field_options, well_corrections
 from well_research_trajectory import dls_analysis
+from well_research_war import compiled_report_path
 from well_research_msl import coordinate_columns, nearby_platform_sql
 
 
@@ -746,7 +747,11 @@ def well_war_page(data_dir: Path, api_well_number: str, page: int, page_size: in
         """,
         [api_well_number],
     )
-    return _page(frame, page, page_size)
+    result = _page(frame, page, page_size)
+    available = compiled_report_path(data_dir.parent / "files" / "war_documents", api_well_number) is not None
+    for row in result["rows"]:
+        row["report_available"] = available
+    return result
 
 
 def well_war_record(data_dir: Path, api_well_number: str, report_id: str) -> dict[str, Any] | None:

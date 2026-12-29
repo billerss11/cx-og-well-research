@@ -24,6 +24,10 @@ Run `well evidence-depths <api>` with the exact 12-digit API. The command reads 
 
 Interpolation begins at the first published survey station. `outside_survey` identifies evidence beyond the surveyed MD range, and `survey_unavailable` identifies evidence without a calculable position. First-station source TVD sets the vertical reference when available, otherwise TVD is relative to that station. East and north offsets are in feet from the first station. Inclination and azimuth are estimates reconstructed from the resampled positions. Use `well trajectory` for the published station angles.
 
+Add `--md <feet>` to inspect one measured depth, for example `well evidence-depths 608084002001 --md 18350`. Read the calculated TVD, offsets, inclination and azimuth in `inspection.station`. At an MD between calculated rows, the CLI interpolates between the adjacent rows and follows the shorter rotation when azimuth crosses north. The CLI reports `outside_survey` for a depth beyond the survey and `survey_unavailable` if it cannot calculate a path.
+
+`inspection.matches` lists each intersecting source row, including coincident and overlapping records. Use `reported_top_md_ft` and `reported_base_md_ft` for the full depth range in increasing MD order. The `covered_*` depths give the part inside the survey. `clipped` marks a range cut short by the survey. A nonzero interval needs some length inside the survey to count, while a point at either survey endpoint counts. Read `evidence_group_counts` to tell missing datasets from groups with no records.
+
 
 ## Well spacing
 
