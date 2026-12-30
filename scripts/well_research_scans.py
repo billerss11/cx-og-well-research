@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -50,14 +49,6 @@ SCOPES = {
     "company": ("COMPANY_NUMBER", ("COMPANY", "COLLATERAL")),
 }
 
-PDF_DIRECTORIES = {
-    "gulf_pdf_dir": "Archive directory containing the series subdirectories.",
-    "plan_pdf_dir": "Preferred PLANS directory, overriding the Gulf archive's PLANS subdirectory.",
-    "plan_original_pdf_dir": "Fallback PLANS directory for original PDFs.",
-    "directional_surveys_dir": "Directional survey directory containing PDF or batch_1829/PDF.",
-    "survey_archive_dir": "Directional survey archive containing scans.csv and per-API folders.",
-}
-
 
 def _label(columns: str) -> str:
     values = ", ".join(f"NULLIF(trim({column}), '')" for column in columns.split())
@@ -99,74 +90,18 @@ def well_counts(data_dir, api):
     return counts
 
 
-def _check_file(root: Path, relative: Path) -> tuple[Path | None, bool]:
+def _local_pdf_available(row: dict, root: Path | None) -> bool | None:
+    if root is None:
+        return None
+    series, document_id = row["series"], int(row["document_id"])
     try:
         root = root.expanduser().resolve()
         if not root.is_dir():
-            return None, False
-        path = (root / relative).resolve()
-        if path.is_relative_to(root) and path.is_file() and path.stat().st_size > 0:
-            return path, True
+            return None
+        path = (root / series / f"{document_id // 1000:03d}" / f"{series}_{document_id}.pdf").resolve()
+        return path.is_relative_to(root) and path.is_file() and path.stat().st_size > 0
     except (OSError, RuntimeError):
-        return None, False
-    return None, True
-
-
-@lru_cache(maxsize=2)
-def _survey_wells(index: Path, modified_ns: int, size: int) -> dict[int, str]:
-    with duckdb.connect() as db:
-        return dict(db.execute("""
-            SELECT CAST(DOC_ID AS INTEGER), API FROM read_csv(?, all_varchar=true)
-            WHERE regexp_full_match(API, '[0-9]{12}') AND regexp_full_match(DOC_ID, '[1-9][0-9]{0,8}')
-            GROUP BY DOC_ID, API
-            QUALIFY count(*) OVER (PARTITION BY DOC_ID) = 1
-        """, [str(index)]).fetchall())
-
-
-def _archived_survey(root: Path, document_id: int) -> bool | None:
-    index, checked = _check_file(root, Path("scans.csv"))
-    if index is None:
-        return False if checked else None
-    try:
-        stat = index.stat()
-        api = _survey_wells(index, stat.st_mtime_ns, stat.st_size).get(document_id)
-    except (OSError, duckdb.Error):
         return None
-    if not api:
-        return False
-    label = f"dirsurv-{document_id}"
-    path, checked = _check_file(root, Path(api, label, f"{api}_{label}.pdf"))
-    return bool(path) if checked else None
-
-
-def _local_pdf_available(row: dict, args) -> bool | None:
-    series, document_id = row["series"], int(row["document_id"])
-    bucket = document_id // 1000
-    relative = Path(f"{bucket:03d}", f"{series}_{document_id}.pdf")
-    primary = (args.gulf_pdf_dir, Path(series) / relative)
-    candidates = [primary]
-    if series == "PLANS":
-        preferred = (args.plan_pdf_dir, relative) if args.plan_pdf_dir else primary
-        candidates = [preferred, (args.plan_original_pdf_dir, relative)]
-    elif series == "DIRSURV":
-        survey = Path("PDF", str(bucket), f"{document_id}.pdf")
-        candidates = [(args.directional_surveys_dir, survey),
-                      (args.directional_surveys_dir, Path("batch_1829") / survey), primary]
-
-    checks = []
-    for root, relative in candidates:
-        if root is None:
-            continue
-        path, checked = _check_file(root, relative)
-        if path:
-            return True
-        checks.append(checked)
-    if series == "DIRSURV" and args.survey_archive_dir:
-        archived = _archived_survey(args.survey_archive_dir, document_id)
-        if archived:
-            return True
-        checks.append(archived is False)
-    return False if checks and all(checks) else None
 
 
 def register(commands):
@@ -181,8 +116,7 @@ def register(commands):
     search.add_argument("--query", default="", help="Document number, filename, description or reference")
     search.add_argument("--page", type=int, default=1)
     search.add_argument("--page-size", type=int, default=25)
-    for name, help_text in PDF_DIRECTORIES.items():
-        search.add_argument("--" + name.replace("_", "-"), type=Path, help=help_text)
+    search.add_argument("--gulf-pdf-dir", type=Path, help="Gulf archive containing the series directories")
 
 
 def _catalogue(data_dir, name):
@@ -280,21 +214,11 @@ def run(args, data_dir, envelope):
                                 [query, args.page_size, (args.page-1)*args.page_size])
             columns = [d[0] for d in result.description]
             rows = [dict(zip(columns, row)) for row in result.fetchall()]
-        paths = publication_paths(data_dir, (
-            "GULF_PDF_PATH", "PLAN_PDF_PATH", "PLAN_ORIGINAL_PDF_PATH", "SURVEY_ARCHIVE_PATH",
-        ))
-        if args.gulf_pdf_dir is None:
-            args.gulf_pdf_dir = paths.get("GULF_PDF_PATH")
-            args.plan_pdf_dir = args.plan_pdf_dir or paths.get("PLAN_PDF_PATH")
-        args.plan_original_pdf_dir = args.plan_original_pdf_dir or paths.get("PLAN_ORIGINAL_PDF_PATH")
-        args.survey_archive_dir = args.survey_archive_dir or paths.get("SURVEY_ARCHIVE_PATH")
-        directional = data_dir.parent / "files" / "directional_surveys"
-        if args.directional_surveys_dir is None and directional.is_dir():
-            args.directional_surveys_dir = directional
+        archive = args.gulf_pdf_dir or publication_paths(data_dir, ("GULF_PDF_PATH",)).get("GULF_PDF_PATH")
         for row in rows:
-            row["available"] = _local_pdf_available(row, args)
+            row["available"] = _local_pdf_available(row, archive)
         data = {"rows": rows, "total_count": total, "page": args.page, "page_size": args.page_size}
-    request = {key: value for key, value in vars(args).items() if key not in PDF_DIRECTORIES and key not in {"output", "data_dir"}}
+    request = {key: value for key, value in vars(args).items() if key not in {"output", "data_dir", "gulf_pdf_dir"}}
     result = envelope("scans." + args.action, request, data, data_dir=data_dir, datasets=[],
                       source_family="BSEE Gulf scanned document catalogues", join_identifier="Series and DOC_ID",
                       warnings=["Unavailable scan catalogues: " + ", ".join(missing)] if missing else [],

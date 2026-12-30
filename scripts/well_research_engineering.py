@@ -28,6 +28,7 @@ from well_research_sources import Sources
 PAIRED_COLUMNS = {"sand_pressure": ("api_a", "api_b"), "sand_water": ("api_1", "api_2")}
 LEGACY_TOPICS = {"sands", "well_tests", "chemistry"}
 SOURCE_STATUSES = {"verified", "retained", "local"}
+SUPPLEMENTAL_SOURCES = {"gas_disposition": "ogor_b", "platform_output": "platform_production"}
 OPERATORS = {
     "text": ["eq", "contains", "empty", "filled"],
     "date": ["eq", "gte", "lte", "empty", "filled"],
@@ -35,12 +36,25 @@ OPERATORS = {
     "boolean": ["eq", "empty", "filled"],
 }
 
+BBL_TO_M3 = 0.158987294928
+MCF_TO_M3 = 28.316846592
+FRACTIONS_AS_PCT = {
+    "cut_1a", "cut_1b", "cut_2a", "cut_2b", "water_cut", "flared_share", "vented_share", "flare_vent_share",
+    "oil_calendar_ratio", "oil_producing_ratio", "gas_calendar_ratio", "gas_producing_ratio",
+}
+
 # Numeric fields whose units cannot be read from their suffix.
 FIELD_UNITS = {
+    **dict.fromkeys(FRACTIONS_AS_PCT, "fraction"),
     "depth": "ft", "oil": "bbl", "gas": "Mcf", "cost": "USD", "mud_weight": "ppg",
+    "boe_pd": "BOE/day", "permeability_md": "mD", "water_cut_change": "fraction",
+    **dict.fromkeys(("days_to_workover_report", "days_to_workover_eor_status", "days_to_planned_workover",
+                     "days_since_inventory", "days_to_next_war_evidence", "days_since_previous_application"), "days"),
 }
 UNIT_SUFFIXES = {
     "_ft_per_day": "ft/day", "_bbl_per_day": "bbl/day", "_mcf_per_day": "Mcf/day",
+    "_bpd": "bbl/day", "_mcfpd": "Mcf/day", "_bbl_per_100ft": "bbl/100 ft",
+    "_psi_ft": "psi/ft", "_ft3": "ft³",
     "_psia": "psia", "_psi": "psi", "_bbl": "bbl", "_mcf": "Mcf", "_ft": "ft",
     "_in": "in", "_ppg": "ppg", "_usd": "USD", "_deg": "degrees", "_pct": "%",
     "_hr": "h", "_hours": "h", "_days": "days", "_acres": "acres",
@@ -52,17 +66,25 @@ METRIC_PROPERTIES = {
     },
     **{
         column: (column.removesuffix("_psia") + "_kpa_abs", KPA_PER_PSI, "kPa(a)")
-        for column in ("pressure_a_psia", "pressure_b_psia")
+        for column in ("pressure_a_psia", "pressure_b_psia", "prior_pressure_psia", "pressure_psia")
     },
     **{
         column: (column.removesuffix("_source").removesuffix("_psi") + "_kpa", KPA_PER_PSI, "kPa")
-        for column in ("pressure_change_source", "flowing_tubing_pressure", "shut_in_pressure",
+        for column in ("pressure_change_source", "pressure_change_psi", "flowing_tubing_pressure", "shut_in_pressure",
                        "casing_line_pressure", "gap_psi", "initial_pressure_psi",
                        "prior_initial_pressure_psi", "current_initial_pressure_psi")
     },
     "initial_temperature_f": ("initial_temperature_c", 5 / 9, "°C"),
-    "pressure_gradient_psi_ft": ("pressure_gradient_kpa_m", KPA_PER_PSI / METERS_PER_FOOT, "kPa/m"),
+    **{
+        column: (column.removesuffix("_psi_ft") + "_kpa_m", KPA_PER_PSI / METERS_PER_FOOT, "kPa/m")
+        for column in ("pressure_gradient_psi_ft", "prior_station_gradient_psi_ft", "station_gradient_psi_ft")
+    },
     "temperature_gradient_f_100ft": ("temperature_gradient_c_100m", 5 / 9 / METERS_PER_FOOT, "°C/100 m"),
+    **{
+        column: (column.removesuffix("_bbl_per_100ft") + "_m3_per_100m", BBL_TO_M3 / METERS_PER_FOOT, "m³/100 m")
+        for column in ("oil_bbl_per_100ft", "median_oil_bbl_per_100ft")
+    },
+    "water_cut_change": ("water_cut_change_pct_points", 100, "percentage points"),
 }
 
 
@@ -128,16 +150,22 @@ def _metric_rows(data):
             conversions[column] = spec
             continue
         key = column.removesuffix("_per_day")
+        if column.endswith("_bpd"):
+            key = column.removesuffix("_bpd") + "_bbl"
+        elif column.endswith("_mcfpd"):
+            key = column.removesuffix("_mcfpd") + "_mcf"
         suffix = "/day" if key != column else ""
         if key.endswith("_bbl"):
-            factor, unit = 0.158987294928, "m³"
+            factor, unit = BBL_TO_M3, "m³"
         elif key.endswith("_mcf"):
-            factor, unit = 28.316846592, "m³"
+            factor, unit = MCF_TO_M3, "m³"
+        elif key.endswith("_ft3"):
+            factor, unit = METERS_PER_FOOT ** 3, "m³"
         elif key.endswith("_ft"):
             factor, unit = METERS_PER_FOOT, "m"
         elif key.endswith("_acres"):
             factor, unit = 0.40468564224, "ha"
-        elif key in {"cut_1a", "cut_1b", "cut_2a", "cut_2b"}:
+        elif key in FRACTIONS_AS_PCT:
             factor, unit = 100, "%"
         else:
             continue
@@ -251,6 +279,13 @@ def _receipts(manifest: dict) -> dict:
     return receipts
 
 
+def _source_versions(topic: str, manifest: dict) -> dict[str, str]:
+    source = SUPPLEMENTAL_SOURCES.get(topic)
+    receipts = manifest.get("engineering_sources", {})
+    version = receipts.get(source) if source and isinstance(receipts, dict) else None
+    return {source: version} if isinstance(version, str) and version else {}
+
+
 def _check_geology(topic: str, manifest: dict) -> list[dict]:
     receipts = _receipts(manifest)
     releases = geology_releases(topic, receipts)
@@ -326,6 +361,8 @@ def report_status(data_dir: Path) -> dict:
             row["definition_version"] = entry.get("definition_version", 1) if entry else None
             row["source_releases"] = geology_releases(topic, _receipts(sources.manifest))
             artifact = _report(sources, data_dir, topic, with_lookup=False)
+            if versions := _source_versions(topic, sources.manifest):
+                row["source_versions"] = versions
             if topic in CURRENT_ATLAS_TOPICS:
                 resolved = _analysis(topic, row["source_releases"], available=True)
                 row.update(source_family=resolved.sources, grain=resolved.grain)
@@ -550,6 +587,8 @@ def run(args, data_dir: Path, envelope) -> tuple[dict, int]:
             source_releases=releases, definition_version=artifact.output.get("definition_version", 1),
             publication={"version": sources.version_dir.name, "pipeline_completed_at": sources.publication["completed_at"]},
         )
+        if versions := _source_versions(topic, sources.manifest):
+            data["source_versions"] = versions
     except (ResearchDataError, EngineeringPublicationIncomplete, duckdb.Error, ArrowException, OSError) as error:
         data = None
         warnings.insert(0, str(error))

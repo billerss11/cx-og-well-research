@@ -48,7 +48,7 @@ def query(data_dir, *args, exit_code=0):
 
 def test_current_definition_diagnostics_and_numerical_breakdown(tmp_path, write_parquet):
     missing = report_status(tmp_path)
-    assert missing["available_count"] == 0 and missing["total_count"] == 32
+    assert missing["available_count"] == 0 and missing["total_count"] == 50
     assert missing["publication"]["status"] == "unavailable"
     base = {
         "api": API_A, "phase": "drilling", "equipment_code": "BOP", "event_date": date(2024, 1, 1),
@@ -151,9 +151,9 @@ def test_discover_by_bilingual_column_and_convert_source_rows(tmp_path):
     from well_research_engineering import _metric_rows
     for term in ["permeability", "渗透率"]:
         data = query(tmp_path, "list", "--query", term)["data"]
-        assert data["matching_count"] == 1 and data["matching_available"] == 0
-        assert data["reports"][0]["topic"] == "sands"
-        assert "permeability_md" in data["reports"][0]["matched_columns"]
+        assert data["matching_count"] == 2 and data["matching_available"] == 0
+        assert {row["topic"] for row in data["reports"]} == {"sands", "sand-performance"}
+        assert all("permeability_md" in row["matched_columns"] for row in data["reports"])
     for term in ["Sand assignments by completion period", "Dated sand assignments"]:
         data = query(tmp_path, "list", "--query", term)["data"]
         assert [row["topic"] for row in data["reports"]] == ["sand-periods"]

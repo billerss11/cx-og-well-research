@@ -41,7 +41,7 @@ def test_platform_search_understands_compound_ids(tmp_path, write_parquet, monke
     assert query(tmp_path, "platforms", "search", "--query", "shell")["data"]["total_count"] == 3
 
 
-def test_plan_scan_availability_with_preferred_and_original_folders(tmp_path):
+def test_plan_scan_checks_nonempty_pdf_in_gulf_archive_on_each_query(tmp_path):
     raw = tmp_path / "unzipped" / "ScannedDocsRawData"
     raw.mkdir(parents=True)
     (raw / "scan_plans.txt").write_text(
@@ -50,24 +50,25 @@ def test_plan_scan_availability_with_preferred_and_original_folders(tmp_path):
         "44,Gulf of Mexico,G11111,MC 1,S-8072,EP,1/25/2022,8,456\n",
         encoding="ascii",
     )
-    preferred = tmp_path / "private-preferred"
-    original = tmp_path / "private-original"
-    for folder in (preferred, original):
-        (folder / "000").mkdir(parents=True)
-    (preferred / "000" / "PLANS_43.pdf").touch()
-    (original / "000" / "PLANS_43.pdf").write_bytes(b"%PDF")
-
-    result = query(tmp_path, "scans", "search", "--plan", "S-8072",
-                   "--plan-pdf-dir", preferred, "--plan-original-pdf-dir", original)
+    archive = tmp_path / "private-archive"
+    folder = archive / "PLANS" / "000"
+    folder.mkdir(parents=True)
+    (folder / "PLANS_43.pdf").write_bytes(b"%PDF")
+    (folder / "PLANS_44.pdf").touch()
+    args = ("scans", "search", "--plan", "S-8072", "--gulf-pdf-dir", archive)
+    result = query(tmp_path, *args)
     assert {row["document_id"]: row["available"] for row in result["data"]["rows"]} == {"43": True, "44": False}
-    assert preferred.name not in json.dumps(result) and original.name not in json.dumps(result)
+    assert archive.name not in json.dumps(result)
+    (folder / "PLANS_44.pdf").write_bytes(b"%PDF")
+    assert all(row["available"] for row in query(tmp_path, *args)["data"]["rows"])
 
     result = query(tmp_path, "scans", "search", "--query", "PLANS_43.pdf", "--gulf-pdf-dir", tmp_path / "offline")
     assert result["data"]["rows"][0]["available"] is None
 
 
-def test_directional_scan_finds_batch_or_unique_archived_document(tmp_path):
-    raw = tmp_path / "unzipped" / "ScannedDocsRawData"
+def test_directional_scan_ignores_old_batch_and_per_api_copies(tmp_path):
+    data = tmp_path / "data"
+    raw = data / "unzipped" / "ScannedDocsRawData"
     raw.mkdir(parents=True)
     api = "608174095301"
     (raw / "scan_dir_surveys.txt").write_text(
@@ -76,7 +77,7 @@ def test_directional_scan_finds_batch_or_unique_archived_document(tmp_path):
                   for doc in (129890, 129891, 129892)),
         encoding="ascii",
     )
-    directional = tmp_path / "directional"
+    directional = tmp_path / "files" / "directional_surveys"
     batch = directional / "batch_1829" / "PDF" / "129"
     batch.mkdir(parents=True)
     (batch / "129890.pdf").write_bytes(b"%PDF")
@@ -92,10 +93,15 @@ def test_directional_scan_finds_batch_or_unique_archived_document(tmp_path):
         folder.mkdir(parents=True)
         (folder / f"{api}_{name}.pdf").write_bytes(b"%PDF")
 
-    result = query(tmp_path, "scans", "search", "--series", "DIRSURV",
-                   "--directional-surveys-dir", directional, "--survey-archive-dir", archive)
+    (tmp_path / "config.yaml").write_text(
+        "PARQUET_FOLDER_PATH: data\nGULF_PDF_PATH: gulf\nSURVEY_ARCHIVE_PATH: archive\n"
+    )
+    folder = tmp_path / "gulf" / "DIRSURV" / "129"
+    folder.mkdir(parents=True)
+    (folder / "DIRSURV_129892.pdf").write_bytes(b"%PDF")
+    result = query(data, "scans", "search", "--series", "DIRSURV")
     assert {row["document_id"]: row["available"] for row in result["data"]["rows"]} == {
-        "129890": True, "129891": True, "129892": False,
+        "129890": False, "129891": False, "129892": True,
     }
 
 
@@ -117,9 +123,8 @@ def test_scan_paths_match_the_selected_data_publication(tmp_path):
     result = query(data, *args)
     assert result["data"]["rows"][0]["available"] is True
     assert "private" not in json.dumps(result)
-    other = query(data, *args, "--directional-surveys-dir", tmp_path)
-    assert other["data"]["rows"][0]["available"] is True
     (tmp_path / "config.local.yaml").write_text("PLAN_PDF_PATH: private/PLANS\n")
+    assert query(data, *args)["data"]["rows"][0]["available"] is None
     override = query(data, *args, "--gulf-pdf-dir", tmp_path)
     assert override["data"]["rows"][0]["available"] is False
     with pytest.raises(ValueError, match="separate"):

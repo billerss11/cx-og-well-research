@@ -14,6 +14,7 @@ from well_research_core import (
     norm_api,
     parquet_path,
     parquet_sql,
+    sql_literal,
     to_jsonable,
     top_rows,
 )
@@ -104,6 +105,52 @@ def _api_match_condition(column: str) -> str:
         f"({normalized} = ? OR starts_with({normalized}, ?) "
         f"OR ends_with({normalized}, ?))"
     )
+
+
+def mixed_timestamp_sql(column: str) -> str:
+    return (
+        f"COALESCE(TRY_CAST({column} AS TIMESTAMP), "
+        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y %I:%M:%S %p'), "
+        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y'))"
+    )
+
+
+def has_apd_id_sql(column: str) -> str:
+    return rf"COALESCE(regexp_matches({column}::VARCHAR, '[^[:space:]\p{{Z}}]'), FALSE)"
+
+
+def canonical_apd_sql(data_dir: Path) -> str:
+    """Resolve permit ownership before filtering by API. Blank IDs stay local to each well."""
+    path = sql_literal(parquet_path(data_dir, "apd_main").as_posix())
+    return f"""
+        SELECT * EXCLUDE (file_row_number), count(*) OVER permit AS source_duplicate_count
+        FROM read_parquet({path}, file_row_number=true)
+        WINDOW permit AS (
+            PARTITION BY SN_APD::VARCHAR,
+                CASE WHEN NOT {has_apd_id_sql("SN_APD")} THEN API_WELL_NUMBER::VARCHAR END
+        )
+        QUALIFY row_number() OVER (
+            permit ORDER BY {mixed_timestamp_sql("APD_STATUS_DT")} DESC NULLS LAST,
+                            {mixed_timestamp_sql("APD_SUB_STATUS_DT")} DESC NULLS LAST, file_row_number
+        ) = 1
+    """
+
+
+def application_documents_sql(data_dir: Path, permits: str | None) -> str:
+    attachments = parquet_sql(data_dir, "application_attachments")
+    if permits is None:
+        return f"SELECT * FROM {attachments}"
+    # An unmatched document keeps its indexed API. A known permit may have lost its API.
+    return f"""
+        SELECT doc.* REPLACE (
+            CASE WHEN permit.SN_APD IS NULL THEN doc.api_well_number::VARCHAR
+                 ELSE permit.API_WELL_NUMBER::VARCHAR END AS api_well_number
+        )
+        FROM {attachments} AS doc
+        LEFT JOIN {permits} AS permit
+             ON CASE WHEN doc.parent_type = 'APD' THEN doc.parent_id::VARCHAR END = permit.SN_APD::VARCHAR
+            AND {has_apd_id_sql("permit.SN_APD")}
+    """
 
 
 def well_data_coverage(
@@ -217,35 +264,29 @@ def well_data_coverage(
 
     apd_main = source("apd_main")
     apd_intervals = source("apd_casing_intervals")
-    canonical_apd = None
+    apd_cte = ""
     if apd_main is not None:
-        canonical_apd = f"""
+        apd_cte = f"""WITH canonical_apd AS MATERIALIZED (
             SELECT SN_APD, API_WELL_NUMBER
-            FROM {apd_main}
-            WHERE API_WELL_NUMBER IS NOT NULL
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY CAST(SN_APD AS VARCHAR)
-                ORDER BY
-                    TRY_CAST(APD_STATUS_DT AS TIMESTAMP) DESC NULLS LAST,
-                    TRY_CAST(APD_SUB_STATUS_DT AS TIMESTAMP) DESC NULLS LAST
-            ) = 1
-        """
+            FROM ({canonical_apd_sql(data_dir)})
+        )"""
         known_categories.add("applications")
         unions.append(
             f"""
             SELECT 'applications' AS category,
                    {_normalized_api_expr('API_WELL_NUMBER')} AS api_well_number
-            FROM ({canonical_apd}) AS canonical_apd
+            FROM canonical_apd
             """
         )
-    if canonical_apd is not None and apd_intervals is not None:
+    if apd_main is not None and apd_intervals is not None:
         known_categories.add("casing")
         unions.append(
             f"""
             SELECT 'casing' AS category,
                    {_normalized_api_expr('parent.API_WELL_NUMBER')} AS api_well_number
             FROM {apd_intervals} AS child
-            JOIN ({canonical_apd}) AS parent ON child.SN_APD_FK = parent.SN_APD
+            JOIN canonical_apd AS parent ON child.SN_APD_FK = parent.SN_APD
+              AND {has_apd_id_sql("parent.SN_APD")}
             """
         )
 
@@ -263,7 +304,13 @@ def well_data_coverage(
     add_direct("production", "production", '"Api Well Number"')
     add_direct("applications", "apm_applications", "api_well_number")
     add_direct("documents", "frs", "API")
-    add_direct("documents", "application_attachments", "api_well_number")
+    if _exists(data_dir, "application_attachments"):
+        known_categories.add("documents")
+        documents = application_documents_sql(data_dir, "canonical_apd" if apd_cte else None)
+        unions.append(f"""
+            SELECT 'documents' AS category, {_normalized_api_expr('api_well_number')} AS api_well_number
+            FROM ({documents})
+        """)
 
     for category_counts in counts.values():
         for category in known_categories:
@@ -273,6 +320,7 @@ def well_data_coverage(
         placeholders = ", ".join("?" for _ in api_values)
         rows = duckdb_df(
             f"""
+            {apd_cte}
             SELECT category, api_well_number, COUNT(*) AS record_count
             FROM ({' UNION ALL '.join(unions)}) AS coverage_record
             WHERE api_well_number IN ({placeholders})

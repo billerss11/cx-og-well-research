@@ -454,7 +454,13 @@ class EngineeringQuery:
                 WHERE threshold_match IS {match}
             """
         direction = "DESC" if descending else "ASC"
-        self.order = f'ORDER BY "{self.sort}" {direction} NULLS LAST, file_row_number'
+        sort_key = f'"{self.sort}"'
+        if pa.types.is_floating(schema.field(self.sort).type):
+            sort_key = f"CASE WHEN {sort_key} = 0 THEN 0 ELSE {sort_key} END"
+        zero_signs = [f'signbit("{field.name}")' for field in schema if pa.types.is_floating(field.type)]
+        # Published rebuilds can store equal sort keys in a different physical order.
+        ties = "file_row_number" if self.legacy else f"row({', '.join([public_columns, *zero_signs])}) ASC"
+        self.order = f"ORDER BY {sort_key} {direction} NULLS LAST, {ties}"
         if self.legacy and not sort and topic == "sands" and {"api", "interval_code", "sand_id"} <= self.columns.keys():
             self.order = "ORDER BY api, interval_code, sand_id, file_row_number"
 

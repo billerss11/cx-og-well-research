@@ -15,7 +15,7 @@ Production and numerical trajectory queries return full records by default. Expl
 Use `--page-size` for paginated/history rows and `--sample-limit` for samples. Put durable-output flags before the command:
 
 ```powershell
-conda run -n cxstreamlit python $script --output <result.json> <command...>
+conda run -n cxstreamlit --no-capture-output python $script --output <result.json> <command...>
 ```
 
 Check the exit code before reading a saved result. An event, WAR or scan command can report a data error on standard output before it writes a result. Save research results separately from event, WAR and scan publications.

@@ -19,7 +19,11 @@ For timeline research, run `well timeline <api>` first and pass the chosen `even
 
 Use `wells search` for well and platform metadata. Use `evidence search` or `evidence detail` for WAR remarks and attachment names. Both accept up to 30 distinct terms separated by commas or line breaks. Exact evidence searches match whole words and phrases, so `fire` excludes `fired` and `fire_report`. Fuzzy searches score the full candidate set. A 12-digit API list in well search selects exact IDs even in fuzzy mode.
 
-`well applications` keeps the filing rows and returns a separate `rig_register` keyed by each APM rig ID on the page. Some releases store an ID as `47935.0` in the application and `47935` in the register. The separate lookup accepts a zero-only decimal suffix and requires one matching register record. A missing register gives null coverage. Do not infer that a current certificate applied on the filing date.
+For repeated APD numbers, `well applications`, `well documents`, `well timeline` and `well data-coverage` use the well on the latest status record across all APIs. Ties use the latest submission date, then the first source row. Check `source_duplicate_count` and use `well raw <api> apd_main` to inspect the original filings. The separate `well permits` and `well casing` queries use the filed records.
+
+Linked APD documents follow the selected record, even when the indexed API differs. An attachment without a matching permit retains its indexed API. A blank permit number cannot link documents or casing across wells in the coverage counts.
+
+`well applications` returns a separate `rig_register` keyed by each APM rig ID on the page. Some releases store an ID as `47935.0` in the application and `47935` in the register. The separate lookup accepts a zero-only decimal suffix and requires one matching register record. A missing register gives null coverage. Do not infer that a current certificate applied on the filing date.
 
 Unresolved approvals still count as approval records. A blank or placeholder asset identifier contributes no linked asset to the count.
 
@@ -49,6 +53,8 @@ scans search --series DIRSURV --query 80752
 
 Cite series and document ID together. An unresolved approval can have a null asset identifier. Never cite its internal group ID as an asset number. Read `date_basis` before describing a test date, receipt, filing or archive entry. WELL, WPT and DIRSURV can use published Parquet data. Other catalogues use the local scan inventories under `unzipped/ScannedDocsRawData`. Missing catalogues give partial coverage. Catalogue entries do not establish that a PDF is available.
 
-The CLI checks `files/directional_surveys` beside the data folder. If the sibling `config.yaml` and optional `config.local.yaml` identify the same Parquet folder, it also uses their local archive settings. To override those defaults, supply the directories to check, for example `scans search --query PLANS_46693.pdf --gulf-pdf-dir <dir>`. For specific collections, use `--plan-pdf-dir`, `--plan-original-pdf-dir`, `--directional-surveys-dir` or `--survey-archive-dir`. The field `available` is `true` when a local copy has content, `false` when a check finds no copy, and `null` when no applicable directory can be checked or an applicable directory is inaccessible. Output uses catalogue identifiers and omits local PDF paths.
+All series, including PLANS and DIRSURV, use one Gulf PDF archive. The CLI reads `GULF_PDF_PATH` from the sibling `config.yaml` and optional `config.local.yaml` when they identify the selected Parquet folder. For one query use `scans search --query PLANS_46693.pdf --gulf-pdf-dir <dir>`. Supply the archive root that contains the series folders.
+
+Each search checks the PDFs on the requested page. `available` is `true` for a nonempty file, `false` for a missing or empty file in a reachable archive, and `null` when the archive cannot be checked. Output omits local PDF paths.
 
 `well documents` and `well data-coverage` include separate public scan counts. They leave the original attachment totals and seven-category coverage unchanged. Use `engineering scans` for reported vs. matched API and lease status.

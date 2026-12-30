@@ -16,6 +16,7 @@ import duckdb
 
 import well_research_indicator_sql as sql
 from well_research_bhp import comparable_bhp
+from well_research_h2s import H2S_NOTES, h2s_history
 from well_research_sources import Sources
 from well_research_current import ResearchDataError
 
@@ -26,6 +27,7 @@ class GulfEngineeringVersionChanged(ResearchDataError):
 
 _SCENARIOS = ("p50", "p70", "p90", "deterministic")
 _APM_SOURCES = ("df_apm_applications", "df_apm_questions", "df_apm_question_responses")
+_H2S_EXTRA = ("df_apd_main", "df_apd_geologic", "df_WAR", "df_apm_main_prop_narrative")
 _SOURCE_NAMES = (
     "df_boreholes", "df_gom_production", "df_wellpath_metrics",
     "df_WAR_main", "raw_war_main_prop", "df_mv_war_tubular_summaries",
@@ -331,7 +333,8 @@ class GulfEngineeringRepository:
         }
 
     def _snapshot(self) -> tuple[str, dict[str, tuple[Path, tuple[int, int]]]]:
-        paths = {name: self._directory / f"{name}.parquet" for name in _SOURCE_NAMES}
+        self._check_publication()
+        paths = {name: self._directory / f"{name}.parquet" for name in (*_SOURCE_NAMES, *_H2S_EXTRA)}
         paths["pipeline_manifest"] = self._directory / "pipeline_manifest.json"
         published = Sources(self._directory)
         for name in ("chemistry", "workovers"):
@@ -341,8 +344,19 @@ class GulfEngineeringRepository:
             except ResearchDataError:
                 self.availability[name] = "unavailable"
         sources = {name: (path, stamp) for name, path in paths.items() if (stamp := _stamp(path)) is not None}
+        self._check_publication()
         version = hashlib.sha256(repr(tuple(sources.items())).encode()).hexdigest()[:20]
         return f"gulf-engineering-v3-{version}", sources
+
+    def _check_publication(self) -> None:
+        if any(self._directory.glob(".etl-rollback-*")):
+            raise GulfEngineeringVersionChanged("Engineering data is being published. Retry the selection.")
+
+    def add_report_coverage(self, result: dict, name: str) -> None:
+        source = f"engineering/{name}.parquet"
+        result["provenance"]["datasets"].append(source)
+        result["coverage"].append({"source": source, "family": "engineering", "required": False,
+                                   "record_count": None, "status": self.availability[name]})
 
     @property
     def version(self) -> str:
@@ -397,8 +411,26 @@ class GulfEngineeringRepository:
                 missing = ', '.join(name for name in required if name not in sources)
                 warnings.append(f"Evidence sources unavailable: {missing}.")
 
+    def h2s(self, apis: list[str], cutoff_month: str | None = None, *, detail=False) -> dict:
+        version, sources = self._snapshot()
+        context, _, cutoff = self._context(sources, version, cutoff_month, "p50")
+        names = (*_H2S_EXTRA, *_APM_SOURCES, "df_WAR_main", "chemistry")
+        h2s_sources = {name: sources[name] for name in names if name in sources}
+        try:
+            with duckdb.connect(config={"threads": 4}) as connection:
+                self._setup(connection, h2s_sources, apis)
+                result = h2s_history(connection, h2s_sources, cutoff, detail=detail)
+        finally:
+            self._ensure_version(version)
+        return {
+            **result, "version": version, "cutoff_month": context["cutoff_month"],
+            "latest_month": context["latest_month"], "cutoff_basis": context["cutoff_basis"],
+            "warnings": context["warnings"] + result["warnings"], "notes": H2S_NOTES,
+        }
+
     def metrics(self, apis: list[str], cutoff_month: str | None = None, scenario: str = "p50") -> dict:
         version, sources = self._snapshot()
+        sources = {name: source for name, source in sources.items() if name not in _H2S_EXTRA}
         response, month, cutoff = self._context(sources, version, cutoff_month, scenario)
         rows = {api: {"api_well_number": api, **_DEFAULTS, "abandonment_cost_scenario": scenario} for api in apis}
         if not rows:
@@ -446,6 +478,7 @@ class GulfEngineeringRepository:
 
     def evidence(self, apis: list[str], cutoff_month: str | None = None, scenario: str = "p50") -> dict:
         version, sources = self._snapshot()
+        sources = {name: source for name, source in sources.items() if name not in _H2S_EXTRA}
         response, _, cutoff = self._context(sources, version, cutoff_month, scenario)
         rows = []
         if apis:

@@ -34,7 +34,7 @@ def _map_schema(path: Path, modified_ns: int, size: int) -> tuple[frozenset[str]
     return frozenset(key.upper() for key in schema.names), version
 
 
-def check_map_coordinates(path: Path, *, require_bottom: bool = False) -> None:
+def check_map_coordinates(path: Path, *, require_bottom: bool = False) -> str:
     stat = path.stat()
     columns, version = _map_schema(path, stat.st_mtime_ns, stat.st_size)
     prefixes = ["SURF_"] if path.name == "df_boreholes.parquet" else [""]
@@ -63,6 +63,7 @@ def check_map_coordinates(path: Path, *, require_bottom: bool = False) -> None:
             f"{path.name} lacks {scope} for {COORDINATE_VERSION}. "
             "Use a consistent CX release with the required WGS84 coordinate metadata."
         )
+    return "EPSG:" + version.rsplit("epsg", 1)[1]
 
 
 SCREEN_VERSION = "gulf-msl-v2"

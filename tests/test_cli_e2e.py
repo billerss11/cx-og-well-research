@@ -95,6 +95,8 @@ def assert_no_map_payload_keys(value):
         (["well", "wellbore", "608054000500"], "well.wellbore"),
         (["well", "casing", "608054000500"], "well.casing"),
         (["well", "war", "608054000500"], "well.war"),
+        (["well", "h2s", "608114057300", "--cutoff-month", "2010-11"], "well.h2s"),
+        (["wells", "indicators", "--metric", "h2s_history", "--block", "GC640"], "wells.indicators"),
         (["well", "permits", "608054000500"], "well.permits"),
         (["well", "files", "608054000500"], "well.files"),
         (["well", "applications", "608044019701", "--page-size", "1"], "well.applications"),
@@ -107,6 +109,10 @@ def assert_no_map_payload_keys(value):
         (["fields", "wells", "AC336"], "fields.wells"),
         (["fields", "leases", "AC336"], "fields.leases"),
         (["fields", "lease-context", "AC336"], "fields.lease-context"),
+        (["fields", "reserves", "MC778"], "fields.reserves"),
+        (["fields", "injection", "sands", "VK786"], "fields.injection.sands"),
+        (["spatial", "seismic-nearby", "--api", "608174033700"], "spatial.seismic-nearby"),
+        (["seismic", "volumes"], "seismic.volumes"),
         (["production", "compare", "608054000500", "608054001200"], "production.compare"),
         (["approvals", "search", "--asset-type", "well", "--page-size", "1"], "approvals.search"),
         (["approvals", "options"], "approvals.options"),
@@ -133,6 +139,9 @@ def test_every_public_command_runs_with_canonical_bounded_json(
     assert result["command"] == expected_command
     assert result["schema_version"] == 1
     assert isinstance(result["warnings"], list)
+    if expected_command == "wells.indicators":
+        # This is the --geometry selector echoed by the CLI.
+        assert result["query"].pop("geometry") == "surface"
     assert_no_map_payload_keys(result)
 
 
@@ -286,9 +295,11 @@ def test_selected_dossier_reports_focused_coverage():
     )
     assert "coverage_scope" in result["provenance"]["derived_fields"]
     assert {row["family"] for row in result["coverage"]}.issubset(
-        {"wells", "platforms", "leases", "companies", "applications", "regulatory", "wellbore", "trajectory", "approvals", "decommissioning", "production_flow"}
+        {"wells", "platforms", "leases", "companies", "applications", "regulatory", "wellbore", "trajectory",
+         "approvals", "decommissioning", "production_flow", "documents"}
     )
-    assert "df_mcp_flow_lease_units.parquet" in {row["source"] for row in result["coverage"]}
+    sources = {row["source"] for row in result["coverage"]}
+    assert {"df_mcp_flow_lease_units.parquet", "df_application_attachments.parquet"} <= sources
 
 
 def test_complete_comparison_is_default_and_date_window_keeps_lifetime_totals():

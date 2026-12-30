@@ -17,3 +17,7 @@ For rankings, report requested alias, resolved column, direction, units, count, 
 Use the existing `cxstreamlit` environment. Query code and geology SQL ship with this skill. The skill reads data from the configured folder and never starts the desktop server. The numerical modules use DuckDB, PyArrow, NumPy, pandas, Pydantic 2, wellpathpy, PyProj, Shapely 2, Rasterio and Pyogrio. Asset attribute fallbacks can use Fiona. The CLI loads spatial libraries only for the relevant numerical commands.
 
 `spatial terrain` lists raster versions and vertical references. `scans list` reports scan catalogue availability. `history active` and platform events use the published `platforms/details.parquet` inventory. See [spatial.md](spatial.md) for optional geodatabases and datum grids.
+
+For [field reports](field-reports.md), check the BOEM reserve publication separately from the dated Sands Atlas and monthly production files. The `sand_history` and `sand_completion_history` tables expose the underlying Atlas records.
+
+The [NAMSS catalog and BOEM seafloor anomalies](spatial.md) have separate local publications. A catalog entry can exist without local traces. [Seismic sections](seismic.md) require an indexed SEG-Y volume and `segyio`. Well ties also use SciPy. Read the vertical datum and time reference before interpreting a marker.

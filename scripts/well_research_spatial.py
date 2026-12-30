@@ -115,6 +115,22 @@ def register(commands):
     for parser in (wells, metadata, point, profile, section, grid, crossing):
         _terrain(parser)
 
+    seafloor = actions.add_parser("seafloor", help="Query BOEM seafloor anomalies by bounds, pipeline, or well")
+    target = seafloor.add_mutually_exclusive_group(required=True)
+    _bounds(target)
+    target.add_argument("--segment", type=int)
+    target.add_argument("--api", type=_api)
+    seafloor.add_argument("--radius-m", type=float, help="Wellhead search radius in metres. Default 1000.")
+    seafloor.add_argument("--horizontal-grid", type=Path, help="Verified NOAA NADCON us_noaa_conus.tif for pipelines.")
+    _assets(seafloor)
+
+    actions.add_parser("seismic-catalog", help="List published NAMSS seismic survey coverage and archive status")
+    seismic = actions.add_parser("seismic-nearby", help="Find NAMSS surveys covering or near a WGS84 point or wellheads")
+    seismic.add_argument("longitude", type=float, nargs="?")
+    seismic.add_argument("latitude", type=float, nargs="?")
+    seismic.add_argument("--api", dest="apis", type=_api, action="append")
+    seismic.add_argument("--radius-km", type=float, default=25)
+
 
 def _position(point):
     lon, lat = point
@@ -146,10 +162,11 @@ def _api_list(values):
 
 
 def _lines(args, pipelines):
-    if (args.points is None) == (args.segment is None):
+    points = getattr(args, "points", None)
+    if (points is None) == (args.segment is None):
         raise ValueError("Specify repeated --point LON LAT or --segment NUMBER.")
-    if args.points:
-        return [_path(args.points)], "EPSG:4326"
+    if points:
+        return [_path(points)], "EPSG:4326"
     number = _range(args.segment, 1, 2_147_483_647, "Segment number")
     try:
         return pipelines.profile_lines(number)
@@ -256,7 +273,131 @@ def _station_rows(track, original):
     return {**track, "stations": [dict(zip(fields, station, strict=True)) for station in track["stations"]]}
 
 
+def _catalog_result(action, query, data, data_dir, envelope, *, datasets, sources,
+                    source_family, units, warnings):
+    result = envelope(f"spatial.{action}", query, data, data_dir=data_dir, datasets=datasets,
+                      source_family=source_family, join_identifier="WGS84 positions and source identifiers",
+                      units={"longitude": "deg", "latitude": "deg", **units}, warnings=warnings)
+    for name, status, count in sources:
+        result["provenance"]["datasets"].append(name)
+        result["coverage"].append({"source": name, "family": "spatial", "record_count": count,
+                                   "status": status, "required": False})
+    return result, 0
+
+
+def _seafloor(args, data_dir, envelope):
+    from spatial import seafloor
+
+    query = {}
+    datasets, sources = [], []
+    if args.radius_m is not None and args.api is None:
+        raise ValueError("--radius-m requires --api.")
+    if args.bounds is not None:
+        west, south, east, north = args.bounds
+        if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+            raise ValueError("Expected ordered WGS84 bounds west, south, east, north.")
+        query["bounds"] = args.bounds
+        data = seafloor.within_bounds(data_dir, args.bounds)
+    elif args.segment is not None:
+        from spatial.coordinates import GulfCoordinates
+        from spatial.geodata import FacilityData
+
+        grid = args.horizontal_grid or data_dir / "unzipped" / "us_noaa_conus.tif"
+        pipelines = FacilityData(data_dir, "Pipelines", args.pipelines_gdb, GulfCoordinates(grid.expanduser().resolve()))
+        lines, operation = _lines(args, pipelines)
+        query["segment"] = args.segment
+        data = seafloor.pipeline_overlap(data_dir, lines, operation)
+        sources.append((pipelines.path.name, "available", None))
+    else:
+        from spatial.wells import wellheads
+
+        radius_m = _range(args.radius_m if args.radius_m is not None else seafloor.DEFAULT_WELL_RADIUS_M,
+                          100, 10_000, "Wellhead search radius (m)")
+        query.update(api=args.api, radius_m=radius_m)
+        positions, operation = wellheads(data_dir, [args.api])
+        if args.api not in positions:
+            raise ResearchDataError(f"Gulf API {args.api} lacks one usable published WGS84 surface position.")
+        data = seafloor.well_proximity(data_dir, positions[args.api], radius_m, operation)
+        datasets.append("boreholes")
+    data.update(matched_count=len(data["rows"]), interpretation_note=seafloor.INTERPRETATION_NOTE)
+    sources.insert(0, (seafloor.PUBLICATION, "available", data["provenance"].get("unique_count")))
+    return _catalog_result(args.action, query, data, data_dir, envelope, datasets=datasets, sources=sources,
+                           source_family="BOEM water-bottom anomalies and BSEE assets",
+                           units={"distance_m": "m", "overlap_m": "m", "unique_overlap_m": "m", "radius_m": "m"},
+                           warnings=[seafloor.INTERPRETATION_NOTE])
+
+
+def _seismic_catalog(args, data_dir, envelope):
+    from spatial import seismic_catalog
+
+    catalog = seismic_catalog.SeismicCatalog(data_dir)
+    data = catalog.metadata()
+    warnings, datasets = [], []
+    query = {}
+    if catalog.status != "available":
+        warnings.append(f"The local NAMSS catalog is {catalog.status}.")
+
+    if args.action == "seismic-catalog":
+        data["surveys"] = catalog.listing()
+        if catalog.status == "available":
+            data["coverage_counts"] = {kind: sum(row["coverage_kind"] == kind for row in data["surveys"])
+                                       for kind in ("footprint", "trackline")}
+    else:
+        from spatial.wells import wellheads
+
+        radius_km = args.radius_km
+        if not 0 < radius_km <= 250:
+            raise ValueError("Radius must be greater than 0 and at most 250 km.")
+        query["radius_km"] = radius_km
+        coordinates = args.longitude, args.latitude
+        if args.apis:
+            if any(value is not None for value in coordinates):
+                raise ValueError("Use either longitude and latitude or well APIs.")
+            apis = _api_list(args.apis)
+            query["apis"] = apis
+            datasets.append("boreholes")
+            try:
+                positions, data["horizontal_operation"] = wellheads(data_dir, apis)
+            except ResearchDataError as error:
+                positions = {}
+                warnings.append(str(error))
+            points, matches, seen = [], [], {}
+            for api in apis:
+                position = positions.get(api)
+                if position is None:
+                    points.append({"api": api, "position_status": "unavailable", "match_count": None})
+                    continue
+                if position not in seen:
+                    seen[position] = catalog.nearby(*position, radius_km)
+                nearby = seen[position]
+                points.append({"api": api, "longitude": position[0], "latitude": position[1],
+                               "position_status": "available",
+                               "match_count": len(nearby) if catalog.status == "available" else None})
+                matches.extend({"api": api, "survey_id": survey_id, "relationship": relationship,
+                                "distance_km": distance_km}
+                               for survey_id, (relationship, distance_km) in nearby.items())
+            data.update(points=points, matches=matches)
+            if len(positions) != len(apis):
+                warnings.append(f"{len(apis) - len(positions)} API wells lack one usable published Gulf wellhead position.")
+        else:
+            if any(value is None for value in coordinates):
+                raise ValueError("Provide longitude and latitude or one or more well APIs.")
+            longitude, latitude = _position(coordinates)
+            query.update(longitude=longitude, latitude=latitude)
+            data["surveys"] = catalog.listing(catalog.nearby(longitude, latitude, radius_km))
+
+    sources = [(seismic_catalog.PUBLICATION, catalog.status, data["catalog_survey_count"])]
+    return _catalog_result(args.action, query, data, data_dir, envelope, datasets=datasets, sources=sources,
+                           source_family="USGS NAMSS survey catalog", units={"distance_km": "km", "radius_km": "km"},
+                           warnings=warnings)
+
+
 def run(args, data_dir, envelope):
+    if args.action == "seafloor":
+        return _seafloor(args, data_dir, envelope)
+    if args.action in {"seismic-catalog", "seismic-nearby"}:
+        return _seismic_catalog(args, data_dir, envelope)
+
     from spatial.facilities import nearest_facilities
     from spatial.geodata import FacilityData
     from spatial.profile import _measure, seabed_profile, summarize_profile

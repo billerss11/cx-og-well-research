@@ -155,6 +155,8 @@ DATASET_CATALOG = {
         required=True,
     ),
     "paleo_reports": _dataset("df_paleo_reports.parquet", "geology"),
+    "sand_history": _dataset("df_sand_history.parquet", "geology"),
+    "sand_completion_history": _dataset("df_sand_completion_history.parquet", "geology"),
     "paleo_picks": _dataset("df_paleo_picks.parquet", "geology"),
     "velocity_stations": _dataset("df_velocity_stations.parquet", "geology"),
     "ihl_intervals": _dataset("df_ihl_intervals.parquet", "geology"),

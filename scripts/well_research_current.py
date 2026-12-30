@@ -40,6 +40,12 @@ from well_research_dossier import build_dossier as build_legacy_dossier
 from well_research_evidence import build_field_audit
 from well_research_lease import build_lease_information
 from well_research_production import build_completion_reconciliation
+from well_research_well_context import (
+    application_documents_sql,
+    canonical_apd_sql,
+    has_apd_id_sql,
+    mixed_timestamp_sql,
+)
 
 
 SEARCH_SORT_FIELDS = {
@@ -1125,14 +1131,6 @@ def approval_options(data_dir: Path) -> dict[str, list[str]]:
     return result
 
 
-def _mixed_timestamp_sql(column: str) -> str:
-    return (
-        f"COALESCE(TRY_CAST({column} AS TIMESTAMP), "
-        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y %I:%M:%S %p'), "
-        f"TRY_STRPTIME(CAST({column} AS VARCHAR), '%m/%d/%Y'))"
-    )
-
-
 def well_applications(
     data_dir: Path,
     api_well_number: str,
@@ -1159,46 +1157,19 @@ def well_applications(
                     GROUP BY parent_id
                 ) AS documents
                   ON CAST(permit.SN_APD AS VARCHAR) = documents.parent_id
+                 AND {has_apd_id_sql("permit.SN_APD")}
             """
             apd_document_count = "COALESCE(documents.document_count, 0)"
         unions.append(
             f"""
-            WITH source AS (
-                SELECT * REPLACE (
-                    {_mixed_timestamp_sql("APD_STATUS_DT")} AS APD_STATUS_DT,
-                    {_mixed_timestamp_sql("APD_SUB_STATUS_DT")} AS APD_SUB_STATUS_DT,
-                    {_mixed_timestamp_sql("REQ_SPUD_DATE")} AS REQ_SPUD_DATE
-                ), ROW_NUMBER() OVER () AS _source_order
-                FROM {parquet_sql(data_dir, "apd_main")}
-                WHERE CAST(API_WELL_NUMBER AS VARCHAR) = ?
-            ),
-            ranked AS (
-                SELECT *,
-                    COUNT(*) OVER (
-                        PARTITION BY CAST(SN_APD AS VARCHAR)
-                    ) AS source_duplicate_count,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY CAST(SN_APD AS VARCHAR)
-                        ORDER BY
-                            APD_STATUS_DT DESC NULLS LAST,
-                            APD_SUB_STATUS_DT DESC NULLS LAST,
-                            _source_order
-                    ) AS _duplicate_rank
-                FROM source
-            ),
-            canonical AS (
-                SELECT * EXCLUDE (_source_order, _duplicate_rank)
-                FROM ranked
-                WHERE _duplicate_rank = 1
-            )
             SELECT
                 CAST(permit.SN_APD AS VARCHAR) AS application_id,
                 'APD' AS source_family,
                 CAST(permit.PERMIT_TYPE AS VARCHAR) AS application_type,
                 NULL::VARCHAR AS status_code,
-                permit.APD_STATUS_DT AS status_date,
-                permit.APD_SUB_STATUS_DT AS submitted_date,
-                permit.REQ_SPUD_DATE AS requested_work_date,
+                {mixed_timestamp_sql("permit.APD_STATUS_DT")} AS status_date,
+                {mixed_timestamp_sql("permit.APD_SUB_STATUS_DT")} AS submitted_date,
+                {mixed_timestamp_sql("permit.REQ_SPUD_DATE")} AS requested_work_date,
                 CAST(permit.BUS_ASC_NAME AS VARCHAR) AS operator_name,
                 CAST(permit.RIG_NAME AS VARCHAR) AS rig_name,
                 CAST(permit.RIG_ID_NUM AS VARCHAR) AS rig_id,
@@ -1213,8 +1184,9 @@ def well_applications(
                 0::BIGINT AS verbal_count,
                 CAST(permit.source_duplicate_count AS BIGINT)
                     AS source_duplicate_count
-            FROM canonical AS permit
+            FROM ({canonical_apd_sql(data_dir)}) AS permit
             {apd_document_join}
+            WHERE CAST(permit.API_WELL_NUMBER AS VARCHAR) = ?
             """
         )
         parameters.append(api_well_number)
@@ -1349,11 +1321,11 @@ def well_documents(
                 CAST(FILE_EXT AS VARCHAR) AS file_extension,
                 CAST(DOC_TYPE AS VARCHAR) AS business_category,
                 COALESCE(
-                    {_mixed_timestamp_sql("CREATED_DATE")},
-                    {_mixed_timestamp_sql("RUN_DATE")}
+                    {mixed_timestamp_sql("CREATED_DATE")},
+                    {mixed_timestamp_sql("RUN_DATE")}
                 ) AS document_date,
                 CASE
-                    WHEN {_mixed_timestamp_sql("CREATED_DATE")} IS NOT NULL THEN 'CREATED_DATE'
+                    WHEN {mixed_timestamp_sql("CREATED_DATE")} IS NOT NULL THEN 'CREATED_DATE'
                     WHEN document_date IS NOT NULL THEN 'RUN_DATE'
                 END AS document_date_basis,
                 NULL::VARCHAR AS operator_name,
@@ -1371,6 +1343,11 @@ def well_documents(
     else:
         warnings.append(f"Missing optional dataset: {DATASETS['frs']}")
     if parquet_path(data_dir, "application_attachments").is_file():
+        permits = None
+        if parquet_path(data_dir, "apd_main").is_file():
+            permits = f"({canonical_apd_sql(data_dir)})"
+        else:
+            warnings.append("APD permit records are unavailable. Attachment well numbers use the published index.")
         unions.append(
             f"""
             SELECT
@@ -1390,7 +1367,7 @@ def well_documents(
                 NULL::VARCHAR AS lease_number,
                 NULL::VARCHAR AS area,
                 NULL::VARCHAR AS block
-            FROM {parquet_sql(data_dir, "application_attachments")}
+            FROM ({application_documents_sql(data_dir, permits)})
             WHERE CAST(api_well_number AS VARCHAR) = ?
             """
         )
@@ -1665,18 +1642,18 @@ def _well_timeline_event_detail(
         return section
 
     if source == "APD":
+        parent_id = source_record_id if source_record_id.strip() else None
         add_section(
             "source-record",
             "APD source record",
             ("apd_main",),
             f"""
                 SELECT *
-                FROM {parquet_sql(data_dir, "apd_main")}
+                FROM ({canonical_apd_sql(data_dir)})
                 WHERE regexp_replace(CAST(API_WELL_NUMBER AS VARCHAR), '[^0-9]', '', 'g') = ?
-                  AND CAST(SN_APD AS VARCHAR) = ?
-                ORDER BY APD_STATUS_DT DESC NULLS LAST
+                  AND CAST(SN_APD AS VARCHAR) IS NOT DISTINCT FROM ?
             """,
-            [normalized_api, source_record_id],
+            [normalized_api, event.get("source_record_id")],
         )
         add_section(
             "questions",
@@ -1695,7 +1672,7 @@ def _well_timeline_event_detail(
                 WHERE CAST(question.SN_APD_FK AS VARCHAR) = ?
                 ORDER BY question.QUESTION_NUM
             """,
-            [source_record_id],
+            [parent_id],
         )
         add_section(
             "casing",
@@ -1709,7 +1686,7 @@ def _well_timeline_event_detail(
                 WHERE CAST(interval.SN_APD_FK AS VARCHAR) = ?
                 ORDER BY interval.CSNG_INTV_NUM, section.CASING_SECTION_NUM
             """,
-            [source_record_id],
+            [parent_id],
         )
         add_section(
             "geology",
@@ -1721,7 +1698,7 @@ def _well_timeline_event_detail(
                 WHERE CAST(SN_APD AS VARCHAR) = ?
                 ORDER BY TOP_MD NULLS LAST
             """,
-            [source_record_id],
+            [parent_id],
         )
         add_section(
             "attachments",
@@ -1729,11 +1706,11 @@ def _well_timeline_event_detail(
             ("application_attachments",),
             f"""
                 SELECT *
-                FROM {parquet_sql(data_dir, "application_attachments")}
+                FROM ({application_documents_sql(data_dir, f"({canonical_apd_sql(data_dir)})")})
                 WHERE parent_type = 'APD' AND CAST(parent_id AS VARCHAR) = ?
                 ORDER BY document_date DESC NULLS LAST, document_name
             """,
-            [source_record_id],
+            [parent_id],
         )
 
     elif source == "APM":
@@ -2568,7 +2545,7 @@ def _platform_register_sql(data_dir: Path) -> str:
     def calendar_date(field: str) -> str:
         if field not in columns:
             return "NULL::VARCHAR"
-        return f"CAST({_mixed_timestamp_sql(field)}::DATE AS VARCHAR)"
+        return f"CAST({mixed_timestamp_sql(field)}::DATE AS VARCHAR)"
 
     return (
         f"(SELECT *, {calendar_date('INSTALL_DATE')} AS register_install_date, "

@@ -5,11 +5,12 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from math import isfinite
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import well_research_gulf_spatial as gulf_spatial
+from well_research_h2s import H2S_DATASETS, H2S_FLAGS, H2S_SOURCE
 
 
 Metric = Literal[
@@ -18,11 +19,12 @@ Metric = Literal[
     "production_status", "reported_status", "subsea_completion_type", "operator",
     "total_md_ft", "tvd_ft", "max_inclination_deg", "horizontal_displacement_m",
     "max_casing_diameter_in", "workover_count", "workover_application_count", "latest_operation_date", "latest_operation_type",
-    "h2s_ever_yes", "h2s_latest_response", "h2s_value", "co2_value", "temperature_f", "pressure_psi",
+    "h2s_history", "h2s_ever_yes", "h2s_latest_response", "h2s_value", "co2_value", "temperature_f", "pressure_psi",
     "water_depth_ft", "depth_m", "elevation_m", "slope_deg", "temporary_abandonment_days",
     "abandonment_cost_usd", "abandonment_cost_effective_date",
 ]
 Scenario = Literal["p50", "p70", "p90", "deterministic"]
+H2sFocus = Literal["known", "yes", "war", "narrative", "chemistry"]
 _TERRAIN_UNITS = {"water_depth_ft": "ft", "depth_m": "m", "elevation_m": "m", "slope_deg": "°"}
 _CATEGORICAL = {
     "production_status", "reported_status", "subsea_completion_type", "operator",
@@ -49,9 +51,15 @@ class GulfAnalysis(BaseModel):
     min_slope_deg: float | None = Field(default=None, ge=0, le=90)
     max_slope_deg: float | None = Field(default=None, ge=0, le=90)
     gas_unit: Literal["ppm", "%", "mol%"] | None = None
+    h2s_focus: H2sFocus | None = None
 
     @model_validator(mode="after")
     def ordered_ranges(self) -> "GulfAnalysis":
+        if self.metric == "h2s_history":
+            if self.model_dump(exclude_defaults=True, exclude={"metric", "cutoff_month", "h2s_focus"}):
+                raise ValueError("H₂S history uses the geographic selection, cutoff month and evidence filter only")
+        elif self.h2s_focus:
+            raise ValueError("--h2s-focus requires --metric h2s_history")
         for low, high in ((self.min_depth_m, self.max_depth_m), (self.min_slope_deg, self.max_slope_deg)):
             if low is not None and high is not None and low > high:
                 raise ValueError("Minimum must not exceed maximum")
@@ -176,6 +184,41 @@ def _comparison(rows: list[dict]) -> dict:
     }
 
 
+def _h2s_category(flags: dict) -> str | None:
+    if flags["known"]:
+        return "h2s_both" if flags["yes"] else "h2s_known"
+    if flags["yes"]:
+        return "h2s_yes"
+    if flags["war"] or flags["narrative"] or flags["chemistry"]:
+        return "h2s_text"
+    if flags["apd"] or flags["apm"]:
+        return "h2s_filing"
+    return None
+
+
+def analyze_h2s(rows: list[dict], options: GulfAnalysis, history: dict) -> tuple[list[dict], dict]:
+    counts = dict.fromkeys(H2S_FLAGS, 0)
+    empty = dict.fromkeys(H2S_FLAGS, False)
+    matched = []
+    for row in rows:
+        flags = history["wells"].get(row["api"], empty)
+        for key in H2S_FLAGS:
+            counts[key] += int(flags[key])
+        if options.h2s_focus and not flags[options.h2s_focus]:
+            continue
+        row["engineering"] = {f"h2s_{key}": value for key, value in flags.items()}
+        row["metric_value"] = _h2s_category(flags)
+        matched.append(row)
+    return matched, {
+        **{key: value for key, value in history.items() if key not in {"wells", "records"}},
+        "metric": options.metric, "unit": "", "units": {"activation_tvd_ft": "ft"},
+        "filters": options.model_dump(include={"metric", "cutoff_month", "h2s_focus"}, exclude_none=True),
+        "sources": {"h2s_history": H2S_SOURCE},
+        "population": len(rows), "matching": len(matched), "h2s_counts": counts,
+        **_summarize(matched, categorical=True),
+    }
+
+
 def analyze_wells(rows: list[dict], options: GulfAnalysis, metrics: dict, *, bhp_metric=False) -> tuple[list[dict], dict]:
     names = _metric_bhp(metrics) if bhp_metric else {}
     data = {record["api_well_number"]: record for record in metrics["rows"]}
@@ -229,7 +272,6 @@ def _metric_bhp(metrics):
 
 def register(wells, api_type):
     from pathlib import Path
-    from typing import get_args
 
     from well_research_spatial import _bounds, _points, TERRAIN_MODES
 
@@ -258,6 +300,7 @@ def register(wells, api_type):
         parser.add_argument("--subsea-completion-type")
         parser.add_argument("--h2s", help="ever_yes, latest_yes, latest_no, conflict, unknown, no_response, "
                             "measured, not_measured, uncertain, measurement_conflict or undated")
+        parser.add_argument("--h2s-focus", choices=get_args(H2sFocus), help="Filter wells by H₂S history evidence")
         parser.add_argument("--gas-unit", choices=["ppm", "%", "mol%"])
         parser.add_argument("--depth-source", choices=["reported", "terrain"], default="reported")
         for attr in ("min-depth-m", "max-depth-m", "min-slope-deg", "max-slope-deg"):
@@ -306,7 +349,6 @@ def _population(data_dir, args):
 
 
 def run(args, data_dir, envelope):
-    from typing import get_args
     from well_research_current import ResearchDataError
     from well_research_indicators import GulfEngineeringRepository, UNITS
 
@@ -314,6 +356,9 @@ def run(args, data_dir, envelope):
     datasets = ["boreholes"]
     warnings = []
     external = []
+    reports = ()
+    source_family = "Gulf well register, operations, tests, chemistry, cost and OGOR-A"
+    join_identifier = "Exact API and inclusive month cutoff. Dated and undated indicators are identified separately."
     units = UNITS
     if args.action == "indicator-options":
         data = dict(engine.filter_options(), metrics=get_args(Metric), scenarios=get_args(Scenario))
@@ -321,7 +366,11 @@ def run(args, data_dir, envelope):
         if min(args.page, args.page_size) < 1:
             raise ValueError("Page and page size must be positive")
         opts = GulfAnalysis(**{key: getattr(args, key) for key in GulfAnalysis.model_fields})
+        h2s = opts.metric == "h2s_history"
         spatial = gulf_spatial.options(args, opts.metric) if args.action == "indicators" else None
+        if h2s and (spatial or args.terrain or getattr(args, "bhp_metric", False)):
+            raise ValueError("Grid, heatmap, terrain and BHP options require a different metric from h2s_history")
+        selection_version = engine.version if h2s else None
         population, operation = _population(data_dir, args)
         if args.geometry == "trajectory":
             datasets.append("azimuth")
@@ -343,8 +392,21 @@ def run(args, data_dir, envelope):
             for row, sample in zip(population, samples, strict=True):
                 row.update(sample)
         apis = [r["api"] for r in population]
-        metrics = engine.metrics(apis, opts.cutoff_month, opts.scenario)
-        matched, data = analyze_wells(population, opts, metrics, bhp_metric=getattr(args, "bhp_metric", False))
+        if h2s:
+            metrics = engine.h2s(apis, opts.cutoff_month)
+            if metrics["version"] != selection_version:
+                raise ResearchDataError("H₂S sources changed during selection. Retry the selection.")
+            matched, data = analyze_h2s(population, opts, metrics)
+            datasets.extend(H2S_DATASETS)
+            reports = ("chemistry",)
+            source_family = "Gulf well register and " + H2S_SOURCE
+            join_identifier = "Exact API, permit and report identifiers with an inclusive cutoff month."
+        else:
+            metrics = engine.metrics(apis, opts.cutoff_month, opts.scenario)
+            matched, data = analyze_wells(population, opts, metrics, bhp_metric=getattr(args, "bhp_metric", False))
+            datasets += ["production", "wellpath_metrics", "war_main", "war_main_prop", "war_tubular",
+                         "apm_applications", "apm_questions", "apm_question_responses", "bhp", "decom_spud_well"]
+            reports = ("chemistry", "workovers")
         if operation:
             data["horizontal_operation"] = operation
         if args.segment:
@@ -354,9 +416,14 @@ def run(args, data_dir, envelope):
             returned = {r["api"] for r in matched}
             data["selection_coverage"] = {
                 "requested": len(requested), "eligible": len(apis), "matching": len(returned),
-                "with_estimate": sum(r["engineering"].get("abandonment_cost_usd") is not None for r in matched),
                 "not_returned": [api for api in requested if api not in returned],
             }
+            if h2s:
+                data["selection_coverage"]["with_history"] = data["known"]
+            else:
+                data["selection_coverage"]["with_estimate"] = sum(
+                    r["engineering"].get("abandonment_cost_usd") is not None for r in matched
+                )
         if len(matched) <= 800:
             data["selected_apis"] = [r["api"] for r in matched]
         units = data["units"]
@@ -369,29 +436,29 @@ def run(args, data_dir, envelope):
             spatial["metric"] = data["metric"]
             data.update(gulf_spatial.summarize(matched, unit=data["unit"], **spatial))
         if args.action == "indicator-evidence":
-            evidence = engine.evidence([r["api"] for r in matched], opts.cutoff_month, opts.scenario)
+            apis_with_match = [r["api"] for r in matched]
+            if h2s:
+                evidence = engine.h2s(apis_with_match, opts.cutoff_month, detail=True)
+                matched = evidence["records"]
+                for record in matched:
+                    record["api_well_number"] = record.pop("api")
+            else:
+                evidence = engine.evidence(apis_with_match, opts.cutoff_month, opts.scenario)
+                matched = evidence["rows"]
             if evidence["version"] != metrics["version"]:
                 raise ResearchDataError("Evidence release changed during selection")
-            matched = evidence["rows"]
         start = (args.page-1) * args.page_size
         data.update(total_count=len(matched), page=args.page, page_size=args.page_size,
                     rows=matched[start:start+args.page_size],
                     not_in_population=sorted(set(args.api or []) - set(apis)))
-        datasets += ["production", "wellpath_metrics", "war_main", "war_main_prop", "war_tubular",
-                     "apm_applications", "apm_questions", "apm_question_responses", "bhp", "decom_spud_well"]
     query = {k: v for k, v in vars(args).items() if v is not None and k not in {
         "output", "data_dir", "gebco", "boem_dir", "bluetopo_dir", "pipelines_gdb", "horizontal_grid", "vdatum_grid"
     }}
     result = envelope("wells." + args.action, query, data, data_dir=data_dir, datasets=datasets,
-                    source_family="Gulf well register, operations, tests, chemistry, cost and OGOR-A",
-                    join_identifier="Exact API and inclusive month cutoff. Dated and undated indicators are identified separately.",
+                    source_family=source_family, join_identifier=join_identifier,
                     units=units, warnings=warnings)
-    if args.action != "indicator-options":
-        for name in ("chemistry", "workovers"):
-            source = f"engineering/{name}.parquet"
-            result["provenance"]["datasets"].append(source)
-            result["coverage"].append({"source": source, "family": "engineering", "required": False,
-                                       "record_count": None, "status": engine.availability[name]})
+    for name in reports:
+        engine.add_report_coverage(result, name)
     for name, available in external:
         result["provenance"]["datasets"].append(name)
         result["coverage"].append({"source": name, "family": "spatial", "required": False,

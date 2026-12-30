@@ -15,8 +15,24 @@ wells indicator-evidence --api 177194053300 --cutoff-month 2017-03
 - `--api` repeats. `--field` uses the field code. `--location` selects the block basis and the default position for shape filters. `--geometry surface|bottom|trajectory` overrides the position for bounds, radius, polygon or corridor matches. Depth and slope still refer to the wellhead. See [spatial.md](spatial.md).
 - `--cutoff-month` includes that month. The default uses the latest reported production month. Dated evidence follows the cutoff. Current operator, borehole status, equipment, terrain and undated survey metrics retain the published values. Distinguish an unknown report from recorded zero production or injection. Gaps interrupt the consecutive zero-month count.
 - `--terrain auto|boem|gebco|bluetopo|bluetopo_auto` adds local terrain samples. Use `--depth-source terrain` to filter or compare estimated depths in metres. The default comparison uses reported water depth converted from feet. Missing values remain unknown. Slope limits use degrees.
-- For H₂S, separate application answers from measured gas. Keep sample context, analyte, unit and qualifier. `indicator-evidence` returns the underlying declarations, gas evidence and cost estimates, including records outside the cutoff. Check `as_of_applicable` before using a record. Check the selected scenario and effective date for costs.
+- For H₂S, separate application answers from measured gas. Keep sample context, analyte, unit and qualifier. Except for `h2s_history`, `indicator-evidence` returns declarations, gas evidence and cost estimates that can include records outside the cutoff. Check `as_of_applicable` before using a record. Check the selected scenario and effective date for costs.
 - `--sort asc|desc` ranks the selected metric, placing missing values last. `--page` and `--page-size` affect the returned rows. Use population statistics and matched counts for the full selection.
+
+## H₂S history
+
+```text
+well h2s 608114057300 --cutoff-month 2010-11
+wells indicators --block GC640 --metric h2s_history --h2s-focus war
+wells indicator-evidence --block GC640 --metric h2s_history --h2s-focus war
+```
+
+Use `well h2s` for all dated records for one exact API. Use `wells indicators --metric h2s_history` for regional counts or a saved API selection. `h2s_counts` counts distinct wells for each source across the original selection. The counts overlap and stay the same when you narrow the wells with `--h2s-focus known|yes|war|narrative|chemistry`. Use the same focus and cutoff with `indicator-evidence` to page through dated records from every available H₂S source for the matching wells.
+
+For WAR evidence, select `kind=war` in `data.rows` (regional) or `data.records` (single well). Check `text` and pass `id` to `well war-record <api> <id>`. Keep any minus sign in the ID. The history date is the report end date. An individual entry can describe an earlier event.
+
+The cutoff includes the whole month and defaults to the latest reported production month. APD drilling permit classifications use the permit status date and retain positive activation plan TVD in feet. APM well modification answers and procedure narratives use the application submission date, falling back to the status date. WAR remarks use the report end date. Chemistry uses the stated test date when present and the source date otherwise. It excludes observations whose source report is dated after the cutoff.
+
+`h2s_both` means a `Known` APD classification and an explicit APM `Yes` occurred by the cutoff. `h2s_known` and `h2s_yes` mark either of those records alone. The remaining classes describe text or chemistry records (`h2s_text`) and other APD classifications or an explicit APM response (`h2s_filing`). Undated records fall outside this history. Check `warnings` for missing sources. A text match may describe a drill or precaution, and a measurement may describe worksite air. Read the original wording and fluid context before interpreting a value. A missing record or an APM `No` cannot rule out H₂S.
 
 ## Compare history
 
@@ -51,7 +67,7 @@ history period drilling 2007 --heatmap
 Use `--grid-km 5|10|25` with `wells indicators` or with `history period`, `cumulative`, `active` and `batch`. The WGS84 Lambert azimuthal equal-area grid is centered at 27° N, 90° W. Column and row indices increase east and north. Cells include their west and south edges. Wells contribute at their wellheads, even when you select by the bottom hole or survey path. Cells at the boundary of a selection include just the selected records.
 
 - `count` includes each matching well or dated event. Volume, workover and abandonment cost metrics support `sum` in their reported units. The cost sum adds individual well estimates under the selected scenario.
-- Depth and other continuous measurements support `mean`, `min`, `max` and `median`. Gas concentrations support `max` and `median` in the selected unit. The H₂S answer `percent` uses explicit yes and no responses. Every metric supports `count`.
+- Depth and other continuous measurements support `mean`, `min`, `max` and `median`. Gas concentrations support `max` and `median` in the selected unit. The H₂S answer `percent` uses explicit yes and no responses. All grid metrics support `count`. The separate `h2s_history` query excludes grids and heatmaps.
 - `--minimum-known` above 1 hides cells with fewer contributors. At the default of 1, a cell with no known values has a null result. A reported zero remains zero.
 - `--scale quantile` uses quintile boundaries from the observed cell values. `linear` uses equal intervals across the observed range. History defaults to `fixed`, with shared bounds for periods of the same duration. The `band` index is zero-based and each edge is an inclusive upper bound. `--product` selects `oil_bbl`, `gas_mcf` or `water_bbl` for production history. Oil is the default.
 - Use `--heatmap` for per-record input weights. Counts use a constant weight per record. With `sum`, only positive values contribute. History volumes use a fixed reference for each product and duration, reported as `reference`. Indicator sums use the sorted positive value at zero-based index `floor(0.9 × count)`. Divide each contributing value by the reference to get its weight. Displayed heatmap density also depends on the renderer’s settings.

@@ -1,11 +1,59 @@
 import hashlib
 import json
+from datetime import date
+
+import pytest
 
 from cx_og_research import build_parser, run
 from well_research_current import well_corrections
+from well_research_engineering import _metric_rows
+
+from test_reports_numerical import publish, query
 
 
 API = "608114035501"
+
+
+def test_platform_output_preset_and_annual_use_published_rows(tmp_path, write_parquet):
+    base = {
+        "complex_id": "100", "structure_number": "1", "producing_wells": 3, "oil_bpd": 100.0,
+        "gas_mcfpd": 50.0, "water_cut": 0.5, "water_cut_change": 0.1, "chronology_status": "no_conflict",
+    }
+    publish(tmp_path, write_parquet, {"platform_output": (1, [
+        dict(base, month=date(2024, 1, 1), water_cut_change=None),
+        dict(base, month=date(2024, 2, 1)),
+        dict(base, month=date(2024, 3, 1)),
+        dict(base, month=date(2024, 3, 1), structure_number="2"),
+    ])})
+    result = query(tmp_path, "platform-output", "--preset", "--metric", "--page-size", "1")
+    data = result["data"]
+    assert data["rows"][0]["structure_number"] == "1"
+    assert data["total_count"] == 3
+    assert data["annual"] == [{"year": 2024, "quantity": 2}]
+    assert data["summary"]["continuous_platform_months"] == 3
+    assert data["rows"][0]["water_cut_change"] == 0.1
+    description = query(tmp_path, "describe", "platform-output")["data"]
+    assert description["units"]["water_cut_change"] == "fraction"
+    assert description["column_labels"]["water_cut_change"] == ["Water cut change", "含水率环比变化"]
+    assert data["metric"]["rows"][0]["values"] == pytest.approx({
+        "oil_m3_per_day": 15.8987294928, "gas_m3_per_day": 1415.8423296,
+        "water_cut_pct": 50, "water_cut_change_pct_points": 10,
+    })
+
+
+def test_recent_report_metric_units_keep_absolute_pressure_and_changes_separate():
+    source = {
+        "pressure_psia": 1000.0, "pressure_change_psi": -100.0, "station_gradient_psi_ft": 0.5,
+        "cement_difference_ft3": 100.0, "oil_bbl_per_100ft": 100.0, "flare_vent_share": 0.01,
+    }
+    metric = _metric_rows({"columns": dict.fromkeys(source, "number"), "rows": [source]})
+    assert metric["source_columns"]["pressure_psia"]["unit"] == "kPa(a)"
+    assert metric["source_columns"]["pressure_change_psi"]["unit"] == "kPa"
+    assert metric["rows"][0]["values"] == pytest.approx({
+        "pressure_kpa_abs": 6894.757293168, "pressure_change_kpa": -689.4757293168,
+        "station_gradient_kpa_m": 11.310296044, "cement_difference_m3": 2.8316846592,
+        "oil_m3_per_100m": 52.161186, "flare_vent_share_pct": 1.0,
+    })
 
 
 def test_engineering_reads_current_publication_only(tmp_path, write_parquet):

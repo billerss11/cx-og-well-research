@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from well_research_config import DATASETS
+from well_research_current import well_applications, well_documents, well_timeline_event
 from well_research_well_context import (
     COVERAGE_CATEGORIES,
     COVERAGE_DATASETS,
@@ -13,6 +14,41 @@ from well_research_well_context import (
 API = "177000000001"
 OLD_API = "177000000002"
 OTHER_API = "177000000003"
+
+
+def test_permit_owner_applies_to_filing_documents_timeline_and_coverage(tmp_path, write_parquet):
+    def filing(number, api, date):
+        return dict(SN_APD=number, API_WELL_NUMBER=api, APD_STATUS_DT=date, APD_SUB_STATUS_DT="2020-01-01",
+                    REQ_SPUD_DATE=None, BUS_ASC_NAME="Co", PERMIT_TYPE="NEW", RIG_NAME=None, RIG_ID_NUM=None)
+
+    blank = "\t\u00a0"
+    write_parquet(tmp_path, DATASETS["apd_main"], [
+        filing("P", OLD_API, "2020-01-01"), filing("P", API, "2/1/2020 1:00:00 PM"),
+        filing("P", OLD_API, "2020-02-01 13:00:00"),  # same time, later file row
+        filing("N", OLD_API, "2020-01-01"), filing("N", None, "2020-02-01"),
+        filing(blank, OLD_API, "2020-01-01"), filing(blank, API, "2020-01-02"),
+    ])
+    write_parquet(tmp_path, DATASETS["application_attachments"], [
+        dict(document_id=number, parent_type="APD", parent_id=number, api_well_number=OLD_API,
+             document_name="Filing", file_extension="pdf", business_category="Permit", document_date="2020-01-01",
+             operator_name="Co", source_family="APD", availability="metadata_only")
+        for number in ("P", "N", blank, "orphan")
+    ])
+    write_parquet(tmp_path, DATASETS["apd_casing_intervals"], [{"SN_APD_FK": "P"}, {"SN_APD_FK": blank}])
+    coverage = well_data_coverage(tmp_path, [API, OLD_API])
+    for api, expected in ((API, (2, 1, 1)), (OLD_API, (1, 2, 0))):
+        counts = coverage[api]["categories"]
+        assert (counts["applications"], counts["documents"], counts["casing"]) == expected
+        filings = well_applications(tmp_path, api, 10)
+        assert filings["records"] == expected[0]
+        assert next(r for r in filings["sample"] if r["application_id"] == blank)["document_count"] == 0
+        assert well_documents(tmp_path, api, 10)["records"] == expected[1]
+    assert well_timeline_event(tmp_path, OLD_API, "APD:P:status")["event"] is None
+    detail = well_timeline_event(tmp_path, API, "APD:P:status")
+    assert detail["event"]["document_count"] == 1
+    sections = {s["key"]: s["rows"] for s in detail["sections"]}
+    assert sections["source-record"][0]["source_duplicate_count"] == 3
+    assert sections["attachments"][0]["api_well_number"] == API
 
 
 def test_data_coverage_matches_seven_category_source_joins(

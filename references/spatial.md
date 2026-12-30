@@ -18,6 +18,10 @@ Use `spatial` for text and numeric results from the local Gulf release. Coordina
 | `section` | `--point -92.45 27.75 --point -92.3 27.9 --width-m 500 --spacing-m 100` |
 | `grid` | `--bounds -92.4 27.8 -92.38 27.82 --size 9` |
 | `track-seabed` | `608074008700 --bounds -92.5 27.7 -92.2 27.9` |
+| `seafloor` | `--bounds -90.06 27.97 -89.96 28.02` |
+| `seafloor` | `--segment 11491` or `--api 608174033700 --radius-m 1000` |
+| `seismic-catalog` | No arguments required |
+| `seismic-nearby` | `-90.15 28.9 --radius-km 25` or `--api 608174033700` |
 
 ## Facilities and wells
 
@@ -40,6 +44,18 @@ For a polygon, provide at least three `--point` vertices, with straight edges in
 `section` reports terrain samples along A–B, projected survey stations, latest WAR casing shoes where the survey supports projection, platforms inside the strip and discrete pipeline crossings. Use `profile.section_summary` for the MSL section and `profile.summary` for native-datum samples. The desktop leaves BlueTopo NAVD88 samples out of the MSL section. Section width is the distance to either side of the axis. Reversing the endpoints reverses chainage and offset sign. The pipeline source supplies horizontal chainage and location. Pipeline elevation and clearance are unknown.
 
 `track-seabed` estimates the crossings of a survey against a 97-by-97 terrain grid within the bounds you supply. It reports connected survey intervals above, below or with unknown relation to the sampled seabed. The desktop treats bed contact as above and reports a crossing when the path leaves on the opposite side. The first crossing corresponds to the desktop marker for an equivalent native terrain grid and horizontal projection. Supply `--projection-bounds` when the desktop scene uses a different extent than its terrain grid. Use `msl_display_level`, source and terrain extent alongside the result. Add `--strict` to require a strict end-depth match. If `excluded_by_strict_filter` is true, the estimated MSL reference failed that screen and the CLI skipped the crossing calculation. A missing crossing can reflect missing coverage. Use source surveys and verified vertical references for clearance decisions.
+
+## BOEM water-bottom anomalies
+
+`seafloor` uses `seafloor/anomalies.sqlite3`. Choose `--bounds` for a study area, `--segment` for a pipeline overlap, or `--api` for wellhead proximity. Use a 100–10,000 m wellhead radius. The default is 1,000 m. The wellhead lookup requires the published BSEE WGS84 coordinates in `df_boreholes.parquet`. Pipeline queries read `unzipped/Pipelines.gdb` or the path supplied by `--pipelines-gdb`.
+
+Each row retains the canonical BOEM object ID and any duplicate source IDs. For a pipeline, `overlap_m` measures each polygon's intersection with the route. `unique_overlap_m` measures the union of those intersections, so shared route lengths count once. A boundary touch can have zero length. For a well, `distance_m` measures the horizontal distance to the polygon and is zero when the polygon covers the wellhead. The scalar location in an anomaly row is a representative point of the polygon or its intersection. Use the BOEM record link and publication date to cite the observation. Spatial overlap or proximity alone cannot establish a leak.
+
+## NAMSS survey coverage
+
+`seismic-catalog` lists survey IDs, source and release metadata, and counts of footprint and trackline surveys from `seismic/catalog/catalog.json`. `seismic-nearby` measures the horizontal distance from a supplied WGS84 point or published Gulf wellhead to the survey coverage. Use a radius greater than zero and up to 250 km. The default is 25 km. `inside_footprint` includes the boundary, `near_footprint` measures distance to the polygon, and `near_trackline` measures distance to the line. Use the survey ID and coverage source URL when citing a match. A footprint match indicates catalog coverage. The coverage search does not test whether a trace exists at that point.
+
+Repeat `--api` to match multiple wellheads or put `--selection <file.json>` before `spatial` to reuse a well selection. Read `points` alongside `matches` to distinguish valid wellheads with no matches from wells with unavailable positions or an unavailable catalog. Look up survey IDs in `seismic-catalog` for the corresponding source metadata. `local_status` is `ready` for a validated local index, `downloaded` for an eligible ZIP in `seismic/archives`, `missing` for an absent or incomplete archive, or `unknown` when the archive link or status is unavailable.
 
 ## Local inputs
 

@@ -49,6 +49,8 @@ from well_research_decom import build_decom_research
 from well_research_decom_queries import asset_detail, authority_detail, authority_search
 import well_research_engineering as engineering
 import well_research_events as events
+import well_research_field_reports as field_reports
+import well_research_h2s as h2s
 import well_research_war as war
 import well_research_geology as geology
 import well_research_history as history
@@ -56,6 +58,7 @@ import well_research_depth as depth
 import well_research_evidence_depths as evidence_depths
 import well_research_analysis as indicators
 import well_research_scans as scans
+import well_research_seismic as seismic
 import well_research_spatial as spatial
 from well_research_evidence import build_field_audit
 from well_research_queries import (
@@ -227,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     events.register(commands, depth.exact_api)
     history.register(commands, depth.exact_api)
     spatial.register(commands)
+    seismic.register(commands)
     scans.register(commands)
 
     wells = commands.add_parser("wells")
@@ -403,6 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
     fields_commands = fields.add_subparsers(dest="action", required=True)
     war.register(evidence_commands, well_commands, depth.exact_api)
     engineering.register_well(well_commands)
+    h2s.register_h2s(well_commands, depth.exact_api)
+    field_reports.register_fields(fields_commands)
     depth.register(well_commands, fields_commands)
     evidence_depths.register(well_commands)
     geology.register(well_commands, fields_commands)
@@ -679,10 +685,11 @@ def _dossier_datasets(sections: list[str] | None) -> list[str]:
         "war_remarks": {"war_main", "war_text"},
         "applications": {"apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"},
         "permits": {"apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"},
-        "documents": {"frs", "application_attachments"},
+        "documents": {"frs", "application_attachments", "apd_main"},
         "approvals": {"asset_approvals"},
         "timeline": {
             "apd_main",
+            "application_attachments",
             "war_main",
             "eor_main",
             "boreholes",
@@ -733,9 +740,10 @@ def _batch_datasets(section: str) -> list[str]:
         "relationships": ["boreholes", "company_all", "lease_data", "structures"],
         "production": ["production", "boreholes"],
         "applications": ["apd_main", "apm_applications", "application_attachments", "apm_main_prop", "apm_rig_view"],
-        "documents": ["frs", "application_attachments"],
+        "documents": ["frs", "application_attachments", "apd_main"],
         "timeline": [
             "apd_main",
+            "application_attachments",
             "apm_events",
             "war_main",
             "eor_main",
@@ -792,9 +800,10 @@ def _use_selection(args, command):
     if hasattr(args, "selection"):
         if requires_apis:
             attr = "api_well_numbers"
-        elif command == "spatial.wells":
+        elif command in {"spatial.wells", "spatial.seismic-nearby"}:
             attr = "apis"
-        elif (command in {"fields.spacing", "fields.development-history", "wells.indicators", "wells.indicator-evidence"}
+        elif (command in {"fields.spacing", "fields.development-history", "wells.indicators", "wells.indicator-evidence",
+                          "seismic.section"}
               or command in {"events.query", "events.statistics", "events.diagnostics", "events.export"}
               or args.group == "history"
               or args.group == "engineering" and args.action not in {"list", "options", "describe", "suggestions"}):
@@ -875,8 +884,14 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         return events.run(args, data_dir, _envelope)
     if args.group == "spatial":
         return spatial.run(args, data_dir, _envelope)
+    if args.group == "seismic":
+        return seismic.run(args, data_dir, _envelope)
     if args.group == "scans":
         return scans.run(args, data_dir, _envelope)
+    if command == "well.h2s":
+        return h2s.run_h2s(args, data_dir, _envelope)
+    if command in {"fields.reserves", "fields.injection"}:
+        return field_reports.run_fields(args, data_dir, _envelope)
     if command in {"wells.indicators", "wells.indicator-evidence", "wells.indicator-options"}:
         return indicators.run(args, data_dir, _envelope)
     if args.group == "engineering" or command in {"well.pressure-control", "well.logging-runs"}:
@@ -1519,7 +1534,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             vars(args),
             data,
             data_dir=data_dir,
-            datasets=["frs", "application_attachments", *scans.WELL_SOURCES.values()],
+            datasets=["frs", "application_attachments", "apd_main", *scans.WELL_SOURCES.values()],
             source_family="BSEE APD/APM attachment metadata, FRS inventory and public scan counts",
             join_identifier="API_WELL_NUMBER / API",
             warnings=data.get("warnings", []),
@@ -1544,6 +1559,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             data_dir=data_dir,
             datasets=[
                 "apd_main",
+                "application_attachments",
                 "apm_events",
                 "war_main",
                 "eor_main",

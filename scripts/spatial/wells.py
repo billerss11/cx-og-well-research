@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+from pyarrow import ArrowException
 
 from .selection import BufferSelection, filter_spatial_rows
 from well_research_current import ResearchDataError, correction_detail
@@ -31,6 +32,29 @@ _SCOPE_COLUMNS = {
 MAX_WELL_DETAILS = 800
 _UNAVAILABLE = MslCheck("unavailable", None, 0)
 _LOGGER = logging.getLogger(__name__)
+
+
+def wellheads(data_directory: Path, apis: list[str]) -> tuple[dict[str, Point], str]:
+    """Read one published WGS84 surface location per requested Gulf API, when available."""
+    path = data_directory / "df_boreholes.parquet"
+    try:
+        before = path.stat()
+        operation = check_map_coordinates(path)
+        with duckdb.connect() as connection:
+            rows = connection.execute("""
+                SELECT DISTINCT API_WELL_NUMBER, SURF_LONGITUDE_WGS84, SURF_LATITUDE_WGS84
+                FROM read_parquet(?)
+                WHERE API_WELL_NUMBER IN (SELECT UNNEST(?::VARCHAR[])) AND REGION_CODE = 'G'
+                  AND SURF_LONGITUDE_WGS84 BETWEEN -180 AND 180
+                  AND SURF_LATITUDE_WGS84 BETWEEN -90 AND 90
+            """, [str(path), apis]).fetchall()
+        after = path.stat()
+    except (OSError, ArrowException, duckdb.Error) as error:
+        raise ResearchDataError("Published BSEE Gulf wellhead coordinates are unavailable.") from error
+    if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+        raise ResearchDataError("Published BSEE wellhead coordinates changed. Retry the query.")
+    counts = Counter(api for api, _, _ in rows)
+    return {api: (lon, lat) for api, lon, lat in rows if counts[api] == 1}, operation
 
 
 def _msl_fields(check: MslCheck) -> dict[str, Any]:
