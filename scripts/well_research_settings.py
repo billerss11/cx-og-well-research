@@ -19,14 +19,47 @@ def config_path() -> Path:
 
 
 def saved_data_dir() -> Path | None:
-    path = config_path()
-    if not path.is_file():
-        return None
-    try:
-        value = json.loads(path.read_text(encoding="utf-8")).get("data_dir")
-    except (OSError, ValueError, TypeError):
-        return None
-    return Path(value).expanduser() if value else None
+    paths = [config_path()]
+    if os.name == "nt":
+        # Codex can redirect LOCALAPPDATA while leaving the user profile readable.
+        paths.append(Path.home() / "AppData" / "Local" / "cx-og-well-research" / "config.json")
+    for path in dict.fromkeys(paths):
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+            value = config.get("data_dir") if isinstance(config, dict) else None
+            if isinstance(value, str) and value.strip():
+                directory = Path(value).expanduser()
+                if directory.is_dir():
+                    return directory
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+def project_data_dir() -> Path | None:
+    working_dir = Path.cwd()
+    roots = (working_dir, *working_dir.parents)
+    for root in roots:
+        config = _project_config(root)
+        if config is None:
+            raise ValueError(f"Cannot read CX project configuration in {root}; check its YAML files and PyYAML.")
+        if "PARQUET_FOLDER_PATH" not in config:
+            continue
+        value = config["PARQUET_FOLDER_PATH"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"PARQUET_FOLDER_PATH in {root} must name the CX data folder.")
+        directory = root / Path(value).expanduser()
+        if not (directory / "df_boreholes.parquet").is_file():
+            raise FileNotFoundError(
+                f"CX project data is unavailable at {directory}; check PARQUET_FOLDER_PATH "
+                f"in {root}. Automatic discovery requires df_boreholes.parquet."
+            )
+        return directory
+    for root in roots:
+        directory = root / "data"
+        if (directory / "df_boreholes.parquet").is_file():
+            return directory
+    return None
 
 
 def resolve_data_dir(explicit: Path | None = None) -> Path:
@@ -39,16 +72,20 @@ def resolve_data_dir(explicit: Path | None = None) -> Path:
         configured = saved_data_dir()
         source = str(config_path())
     if configured is None:
+        configured = project_data_dir()
+        source = "the current project's Parquet path"
+    if configured is None:
         raise FileNotFoundError(
-            "CX O&G data folder is not configured. Ask the user for the folder "
-            "containing the CX Parquet files, then run the configure command."
+            "No available CX O&G data folder was found in saved settings or the "
+            "current project and its parents (PARQUET_FOLDER_PATH or data/df_boreholes.parquet). "
+            "Run from the CX project, pass --data-dir, or configure the data folder."
         )
 
     resolved = configured.expanduser().resolve()
     if not resolved.is_dir():
         raise FileNotFoundError(
             f"The CX O&G data folder configured by {source} is unavailable: {resolved}. "
-            "Ask the user for its current location, then run the configure command again."
+            f"Correct or remove the {source} path before retrying."
         )
     return resolved
 
@@ -63,16 +100,14 @@ def save_data_dir(data_dir: Path) -> Path:
     return destination
 
 
-def publication_paths(data_dir: Path, keys) -> dict[str, Path]:
-    """Use optional local publication paths only when the CX configuration names this dataset."""
-    root = data_dir.parent
+def _project_config(root: Path) -> dict | None:
     shared = root / "config.yaml"
     if not shared.is_file():
         return {}
     try:
         import yaml
     except ImportError:
-        return {}
+        return None
     try:
         config = {}
         for path in (shared, root / "config.local.yaml"):
@@ -80,8 +115,21 @@ def publication_paths(data_dir: Path, keys) -> dict[str, Path]:
                 values = yaml.safe_load(path.read_text(encoding="utf-8"))
                 if isinstance(values, dict):
                     config.update(values)
-        if not config.get("PARQUET_FOLDER_PATH") or (root / config["PARQUET_FOLDER_PATH"]).resolve() != data_dir:
+                elif values is not None:
+                    return None
+        return config
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return None
+
+
+def publication_paths(data_dir: Path, keys) -> dict[str, Path]:
+    """Use optional local publication paths only when the CX configuration names this dataset."""
+    root = data_dir.parent
+    config = _project_config(root) or {}
+    value = config.get("PARQUET_FOLDER_PATH")
+    try:
+        if not isinstance(value, str) or not value or (root / value).resolve() != data_dir:
             return {}
         return {key: root / config[key] for key in keys if isinstance(config.get(key), str) and config[key]}
-    except (OSError, ValueError, TypeError, yaml.YAMLError):
+    except (OSError, ValueError, RuntimeError):
         return {}

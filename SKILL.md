@@ -19,16 +19,31 @@ Read the configured CX data directory directly. Engineering reports require its 
 
 Global options precede the command. Use `--data-dir`, `--format json|markdown`, `--output`, `--sample-limit` or `--selection <file.json>`. JSON is the default. Use `<group> <action> -h` for syntax. Keep exact 12-digit APIs, including leading zeros. For carrying a complete well selection across reports, see [api-parity.md](references/api-parity.md).
 
-## First-run data setup
+## Data discovery and setup
 
-Run the requested query normally. If only a report, index, event library or terrain source is missing, keep the current data folder and check the relevant reference. If the CLI reports that the data folder is
-not configured or unavailable:
+Run the requested query normally. The CLI checks `--data-dir`, then
+`CX_OG_DATA_DIR`, then saved settings. On Windows it also reads the original
+user-profile settings when sandbox-redirection hides the `LOCALAPPDATA` copy.
+If saved settings are missing, invalid or point to an unavailable folder, it
+checks the current directory and its parents for `config.yaml` plus
+`config.local.yaml`. The nearest `PARQUET_FOLDER_PATH` setting wins and resolves
+relative to that project. Only if none of those configurations names a data
+folder does it try their `data` subdirectories. Automatic project discovery
+requires `df_boreholes.parquet`; it does not scan other folders or drives.
+Malformed project configuration or an unavailable project path is an error,
+not permission to select another dataset.
 
-1. Ask the user: "Please provide the folder containing the CX Parquet files."
-2. Do not ask them to set an environment variable or find the application repository.
-3. Run `configure <folder>` with their answer. This validates and saves the path locally for that machine.
-4. If no recognized Parquet files are found, explain that the selected folder is incorrect and ask again.
-5. Retry the original query after configuration succeeds.
+When working in a CX checkout, run from its root or a subdirectory. Do not ask
+for the Parquet path just because the sandbox settings file is absent. If a
+path supplied explicitly or through `CX_OG_DATA_DIR` is unavailable, check that
+override instead of silently selecting another dataset. If only a report,
+index, event library or terrain source is missing, keep the current data folder
+and check the relevant reference.
+
+Only when no available data folder can be found, ask the user for the folder
+containing the CX Parquet files. Run `configure <folder>` with their answer;
+this validates and saves the path locally. Retry the query after configuration
+succeeds. Do not ask them to set an environment variable or find the repository.
 
 Use `--data-dir` only for a one-query override. `CX_OG_DATA_DIR` is an optional
 advanced override; never require the user to understand or configure it.
